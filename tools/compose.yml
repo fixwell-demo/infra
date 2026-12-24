@@ -1,0 +1,47 @@
+# Command line tools run from pinned images, so the laptop and CI use the same
+# builds. Run them through the Makefile, which sets RUN_AS to the calling user so
+# that nothing in the working tree ends up owned by root.
+name: fixwell-infra-tools
+
+x-tool: &tool
+  user: "${RUN_AS:-1000:1000}"
+  volumes:
+    - ..:/workspace
+  # The default bridge, so Compose does not create a network for one-off tools.
+  network_mode: bridge
+
+services:
+  terraform:
+    <<: *tool
+    image: hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
+    working_dir: /workspace/terraform
+    environment:
+      HOME: /tmp
+
+  tflint:
+    <<: *tool
+    image: ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc
+    working_dir: /workspace/terraform
+    environment:
+      HOME: /tmp
+      TFLINT_PLUGIN_DIR: /workspace/.tflint.d
+
+  trivy:
+    <<: *tool
+    image: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+    # The checks built into this image are used, so no network is needed.
+    network_mode: none
+    environment:
+      HOME: /tmp
+
+  gitleaks:
+    <<: *tool
+    image: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    network_mode: none
+    working_dir: /workspace
+    environment:
+      HOME: /tmp
+      # The mounted repository belongs to another user as far as git can tell.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: /workspace

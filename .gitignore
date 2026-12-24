@@ -25,5 +25,10 @@ crash.log
 
 # Ansible
 *.retry
-inventory/hosts.ini
+**/inventory/hosts.ini
 vault-password*
+
+# Tooling
+.venv/
+.ansible/
+.tflint.d/

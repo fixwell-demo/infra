@@ -1,11 +1,18 @@
 # Fixwell infrastructure
 
+[![CI](https://github.com/fixwell-demo/infra/actions/workflows/ci.yml/badge.svg)](https://github.com/fixwell-demo/infra/actions/workflows/ci.yml)
+
 The server behind the Fixwell demo lab as code: Terraform, Ansible, Docker Compose, Traefik, Cloudflare, backups.
 
-Part of the **Fixwell demo lab** by Andrei Hurjui. Fixwell is a fictional company
-and all data is made up.
+Fixwell is a fictional company. This is a working demo lab by Andrei Hurjui; all
+data is made up.
 
-## What is in here
+## What it covers
+
+The project is being built in steps. In place today: the repository layout, the
+checks and CI. The table under "Demonstrated features" shows what works.
+
+The full scope:
 
 - **Terraform** for the server, firewall and DNS
 - **Ansible** for hardening and Docker
@@ -26,14 +33,33 @@ and all data is made up.
 `showcase.yml` lists each feature with its live address, how to try it, and where
 its source and tests are.
 
-## Running it locally
+## Layout
 
-Coming with the first slice: one command to start it and one to run all tests.
+| Path | Contents |
+|---|---|
+| `terraform/` | Provider configuration and version lock |
+| `ansible/` | Playbook and example inventory |
+| `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
+| `Makefile` | Entry point for every check, used locally and in CI |
+| `.github/` | CI workflow and Dependabot settings |
+
+## Running the checks
+
+You need Docker (with Compose), make, git and Python 3.12. Then:
+
+```sh
+make check
+```
+
+It checks Terraform formatting, validates and lints the Terraform code, lints the
+Ansible code, scans for insecure configuration and committed secrets, and audits
+the Python dependencies. It needs no credentials. `make` on its own lists the
+single targets.
 
 ## Configuration
 
-Settings come from environment variables. Copy `.env.example` to `.env` and fill it
-in. No secret is stored in this repository.
+Settings come from environment variables. `.env.example` lists the names; real
+values go in `.env`, which is gitignored. No secret is stored in this repository.
 
 ## Licence
 
