@@ -36,9 +36,15 @@ entries:
     runs:
   - skill: traefik-tls
     title: Traefik reverse proxy with automatic TLS and security headers
-    status: planned
-    url:
-    try:
+    status: live
+    url: https://whoami.fixwelldemo.com/
+    try: >-
+      Open the page and look at the response headers in the browser's developer tools:
+      X-Robots-Tag, Strict-Transport-Security, X-Content-Type-Options, Referrer-Policy,
+      X-Frame-Options and Permissions-Policy are added by Traefik to every route. Ask for
+      the http:// address and you are redirected to https://. The body is the request as
+      Traefik forwarded it. Behind Cloudflare the server presents a Let's Encrypt wildcard
+      certificate that Traefik obtains and renews by itself over the DNS-01 challenge.
     source: traefik/
     tests: traefik/tests/headers.sh
     runs:
