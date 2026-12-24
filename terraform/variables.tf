@@ -72,7 +72,7 @@ variable "image" {
 }
 
 variable "ssh_public_key" {
-  description = "ed25519 public key that may log in to the server."
+  description = "ed25519 public key installed for the administrator on first boot. Changing it later does not change the server: rotate keys with Ansible."
   type        = string
   nullable    = false
 
@@ -83,7 +83,7 @@ variable "ssh_public_key" {
 }
 
 variable "admin_user" {
-  description = "Administrator account created on first boot."
+  description = "Administrator account created on first boot. Fixed once the server exists: a later change is not applied to it."
   type        = string
   default     = "deploy"
   nullable    = false
@@ -101,8 +101,8 @@ variable "ssh_allowed_cidrs" {
   nullable    = false
 
   validation {
-    condition     = length(var.ssh_allowed_cidrs) > 0 && alltrue([for cidr in var.ssh_allowed_cidrs : can(cidrhost(cidr, 0))])
-    error_message = "ssh_allowed_cidrs must be a non-empty list of CIDR ranges."
+    condition     = length(var.ssh_allowed_cidrs) > 0 && alltrue([for cidr in var.ssh_allowed_cidrs : try(cidrhost(cidr, 0) == split("/", cidr)[0], false)])
+    error_message = "ssh_allowed_cidrs must be a non-empty list of CIDR ranges written as network addresses (203.0.113.0/24, not 203.0.113.5/24)."
   }
 }
 
@@ -114,8 +114,8 @@ variable "http_allowed_cidrs" {
   validation {
     # A conditional, because || does not short-circuit around a null list.
     condition = var.http_allowed_cidrs == null ? true : (
-      length(var.http_allowed_cidrs) > 0 && alltrue([for cidr in var.http_allowed_cidrs : can(cidrhost(cidr, 0))])
+      length(var.http_allowed_cidrs) > 0 && alltrue([for cidr in var.http_allowed_cidrs : try(cidrhost(cidr, 0) == split("/", cidr)[0], false)])
     )
-    error_message = "http_allowed_cidrs must be null or a non-empty list of CIDR ranges."
+    error_message = "http_allowed_cidrs must be null or a non-empty list of CIDR ranges written as network addresses."
   }
 }

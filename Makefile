@@ -44,11 +44,15 @@ tf-init: ## Connect Terraform to the remote state (needs terraform/backend.hcl)
 		echo "terraform/backend.hcl is missing: copy terraform/backend.example.hcl and fill it in." >&2; exit 1; }
 	$(TOOL) terraform init -input=false -lockfile=readonly -backend-config=backend.hcl
 
+# The old plan is removed first and after a successful apply, so a plan that
+# failed to build can never leave an earlier one behind to be applied.
 tf-plan: ## Save a plan to terraform/fixwell.tfplan
+	rm -f terraform/fixwell.tfplan
 	$(TOOL) terraform plan -input=false -out=fixwell.tfplan
 
 tf-apply: ## Apply the saved plan
 	$(TOOL) terraform apply -input=false fixwell.tfplan
+	rm -f terraform/fixwell.tfplan
 
 # Assigned first, so a failed or empty output leaves no half-written inventory.
 inventory: ## Write the Ansible inventory from the Terraform outputs

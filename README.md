@@ -75,6 +75,9 @@ These need real tokens in `.env` and `terraform/backend.hcl` (copied from
 - `make tf-plan` saves a plan; `make tf-apply` applies that saved plan and nothing else.
 - `make inventory` writes the Ansible inventory from the Terraform outputs.
 
+The administrator name and SSH key are installed on first boot only. Changing
+either variable later does not change the server; rotate keys with Ansible.
+
 ## Configuration
 
 Settings come from environment variables. `.env.example` lists the names; real

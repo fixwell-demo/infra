@@ -168,6 +168,9 @@ run "rejects_bad_inputs" {
     location       = "ash"
     ssh_public_key = "ssh-rsa AAAAB3NzaC1yc2EEXAMPLEONLY operator@example.com"
     subdomains     = ["Bad_Label"]
+    # Host bits set: the firewall API accepts network addresses only.
+    ssh_allowed_cidrs  = ["198.51.100.7/24"]
+    http_allowed_cidrs = ["203.0.113.5/24"]
   }
 
   expect_failures = [
@@ -175,5 +178,7 @@ run "rejects_bad_inputs" {
     var.location,
     var.ssh_public_key,
     var.subdomains,
+    var.ssh_allowed_cidrs,
+    var.http_allowed_cidrs,
   ]
 }
