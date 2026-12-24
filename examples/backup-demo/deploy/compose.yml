@@ -1,0 +1,149 @@
+# A database that opts into the nightly backup and the nightly reset, as project
+# `backup-demo`. It has no route. How it works: docs/deploying-a-project.md
+name: backup-demo
+
+# The two one-off services: clients of `db` that hold nothing of their own.
+x-client: &client
+  image: &postgres postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+  # The two passwords. They are read in the container, so they are not written into
+  # the installed Compose file.
+  env_file: .env
+  environment: &connection
+    PGHOST: db
+    PGUSER: demo
+    PGDATABASE: demo
+  depends_on:
+    db:
+      condition: service_healthy
+  networks: [internal]
+  user: "70:70" # postgres
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 128m
+
+services:
+  # The database, reachable only on the project's own network.
+  db:
+    image: *postgres
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_DB: demo
+    networks: [internal]
+    user: "70:70"
+    read_only: true
+    tmpfs: [/tmp, /var/run/postgresql] # lock file and socket
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    volumes:
+      - db:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "demo", "-d", "demo"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # Every night: puts the fixtures back, as the administrator of this database, and
+  # makes sure that the account of `backup` exists and can only read. All data is
+  # made up, and the same on every run.
+  reset:
+    <<: *client
+    profiles: [reset]
+    command:
+      - sh
+      - -c
+      - |
+        : "$${BACKUP_DB_PASSWORD:?}"
+        PGPASSWORD="$$POSTGRES_PASSWORD" exec psql -q -v ON_ERROR_STOP=1 --single-transaction <<'SQL'
+        SET client_min_messages = warning;
+
+        CREATE TABLE IF NOT EXISTS customers (
+          id integer PRIMARY KEY,
+          name text NOT NULL,
+          email text NOT NULL UNIQUE,
+          phone text NOT NULL,
+          address text NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS jobs (
+          id integer PRIMARY KEY,
+          customer_id integer NOT NULL REFERENCES customers (id),
+          service text NOT NULL,
+          status text NOT NULL,
+          price_cents integer NOT NULL,
+          scheduled_on date NOT NULL
+        );
+        TRUNCATE jobs, customers;
+
+        INSERT INTO customers
+        SELECT n,
+               first || ' ' || last,
+               lower(first || '.' || last) || '@example.com',
+               '555-01' || lpad(n::text, 2, '0'),
+               (n * 3) || ' ' || street || ', Northbay'
+        FROM (
+          SELECT n,
+                 (ARRAY['Ada', 'Bram', 'Cleo', 'Dario', 'Elin', 'Fenn'])[1 + n % 6] AS first,
+                 (ARRAY['Ashcombe', 'Brindlow', 'Carrowell', 'Dunmarsh', 'Elderfen', 'Foxleigh', 'Garnet'])[1 + n % 7] AS last,
+                 (ARRAY['Harbor Lane', 'Juniper Street', 'Lantern Road', 'Millpond Way'])[1 + n % 4] AS street
+          FROM generate_series(1, 12) AS n
+        ) AS people;
+
+        INSERT INTO jobs
+        SELECT n,
+               1 + (n * 5) % 12,
+               (ARRAY['plumbing', 'electrical', 'cleaning', 'appliance repair'])[1 + n % 4],
+               (ARRAY['requested', 'scheduled', 'done', 'cancelled'])[1 + (n / 4) % 4],
+               4500 + (n * 1375) % 30000,
+               DATE '2026-01-05' + n
+        FROM generate_series(1, 28) AS n;
+
+        -- psql takes the password from the environment and quotes it itself, so it
+        -- is neither in this text nor in the arguments of a process.
+        \getenv backup_password BACKUP_DB_PASSWORD
+        SELECT 'CREATE ROLE demo_backup'
+        WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'demo_backup') \gexec
+        ALTER ROLE demo_backup WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+          NOREPLICATION NOBYPASSRLS PASSWORD :'backup_password';
+        GRANT pg_read_all_data TO demo_backup;
+        -- Otherwise every account may still create temporary tables.
+        REVOKE TEMPORARY ON DATABASE demo FROM PUBLIC;
+        SQL
+
+  # Every night, before the reset: dumps the database into the volume that is
+  # uploaded. A failed or empty dump keeps the previous one. Its account is created
+  # by `reset`, so it fails until that has run once.
+  backup:
+    <<: *client
+    profiles: [backup]
+    environment:
+      <<: *connection
+      PGUSER: demo_backup
+      POSTGRES_PASSWORD: "" # the administrator's, which .env would also hand over
+    volumes:
+      # A new volume takes its owner from this directory of the image, so that the
+      # non-root user can write to it.
+      - dump:/var/lib/postgresql
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        cd /var/lib/postgresql
+        PGPASSWORD="$$BACKUP_DB_PASSWORD" pg_dump --file=db.sql.tmp
+        test -s db.sql.tmp
+        mv db.sql.tmp db.sql
+
+networks:
+  internal:
+    internal: true # no way out either
+
+volumes:
+  db:
+  # The only volume that is backed up: the database's own files never are.
+  dump:
+    labels:
+      fixwell.backup: "true"
