@@ -34,8 +34,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-(umask 077 && printf 'POSTGRES_PASSWORD=%s\n' \
-  "$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')" >"$TMP/.env") || exit 1
+secret() {
+  od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+(umask 077 && printf 'POSTGRES_PASSWORD=%s\nBACKUP_DB_PASSWORD=%s\n' \
+  "$(secret)" "$(secret)" >"$TMP/.env") || exit 1
 
 if ! compose up -d --wait --wait-timeout 120 >"$TMP/up.log" 2>&1; then
   cat "$TMP/up.log" >&2
@@ -84,10 +88,26 @@ check() {
   fi
 }
 
+# SQL sent the way `backup` connects: from its container, with its account.
+# shellcheck disable=SC2016 # expanded in the container
+as_backup() {
+  compose run --rm -T backup sh -c \
+    'PGPASSWORD="$BACKUP_DB_PASSWORD" exec psql -v ON_ERROR_STOP=1 -Atq -c "$1"' sh "$1" \
+    </dev/null >"$TMP/last" 2>&1
+}
+
+refused() {
+  ! as_backup "$1" && grep -q 'permission denied' "$TMP/last"
+}
+
 FIXTURES=""
 
 no_network_created() {
   [ -z "$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT")" ]
+}
+
+backup_fails_before_reset() {
+  ! run backup && in_dump 'test ! -e /v/db.sql && test ! -e /v/db.sql.tmp' >>"$TMP/last" 2>&1
 }
 
 reset_fills_empty_database() {
@@ -121,12 +141,40 @@ password_required() {
     grep -q 'password authentication failed' "$TMP/last"
 }
 
+one_backup_account() {
+  [ "$(sql "SELECT string_agg(rolname, ',' ORDER BY rolname) FROM pg_roles WHERE rolname !~ '^pg_'")" = demo,demo_backup ] &&
+    [ "$(sql "SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls
+              FROM pg_roles WHERE rolname = 'demo_backup'")" = f ] &&
+    [ "$(sql "SELECT string_agg(roleid::regrole::text, ',') FROM pg_auth_members
+              WHERE member = 'demo_backup'::regrole")" = pg_read_all_data ]
+}
+
+backup_account_only_reads() {
+  # Without the first statement, a broken login would pass for a refusal.
+  as_backup 'SELECT count(*) FROM jobs' && grep -qx 28 "$TMP/last" &&
+    refused "INSERT INTO jobs VALUES (999, 1, 'x', 'x', 0, '2026-01-01')" &&
+    refused 'TRUNCATE jobs' &&
+    refused 'CREATE TABLE extra (id integer)' &&
+    refused 'CREATE TEMPORARY TABLE extra (id integer)'
+}
+
+# shellcheck disable=SC2016 # expanded in the container
+backup_lacks_admin_password() {
+  compose run --rm -T backup sh -c 'test -z "$POSTGRES_PASSWORD"' </dev/null >"$TMP/last" 2>&1
+}
+
+# Lines of data in the dump's COPY block of a table.
+dumped_rows() {
+  in_dump "sed -n '/^COPY public.$1 /,/^\\\\\\.\$/p' /v/db.sql | sed '1d;\$d' | wc -l | tr -d ' '"
+}
+
 backup_writes_dump() {
   run backup || return 1
   in_dump 'test -s /v/db.sql && test ! -e /v/db.sql.tmp &&
     grep -q "^CREATE TABLE public.customers " /v/db.sql &&
     grep -q "^CREATE TABLE public.jobs " /v/db.sql &&
-    grep -q "@example.com" /v/db.sql' >>"$TMP/last" 2>&1
+    grep -q "@example.com" /v/db.sql' >>"$TMP/last" 2>&1 &&
+    [ "$(dumped_rows customers)" = 12 ] && [ "$(dumped_rows jobs)" = 28 ]
 }
 
 only_dump_volume_labelled() {
@@ -144,17 +192,21 @@ backup_writes_every_run() {
 failed_backup_keeps_dump() {
   local before
   before=$(in_dump 'sha256sum /v/db.sql') || return 1
-  ! run backup -e POSTGRES_PASSWORD=not-the-password &&
+  ! run backup -e BACKUP_DB_PASSWORD=not-the-password &&
     [ "$(in_dump 'sha256sum /v/db.sql')" = "$before" ]
 }
 
 check "no Docker network created" no_network_created
+check "backup before the first reset fails and writes nothing" backup_fails_before_reset
 check "reset creates and fills the tables: 12 customers, 28 jobs" reset_fills_empty_database
 check "every e-mail address ends in @example.com" emails_are_fictional
 check "every phone number is 555-01xx" phones_are_fictional
 check "reset restores the same data every time" reset_is_deterministic
 check "the database asks for the password" password_required
-check "backup writes a dump with both tables" backup_writes_dump
+check "one backup account, with no right but reading" one_backup_account
+check "the backup account cannot write or create" backup_account_only_reads
+check "backup is not given the administrator's password" backup_lacks_admin_password
+check "backup writes a dump with both tables and every row" backup_writes_dump
 check "only the dump volume is labelled for backup" only_dump_volume_labelled
 check "backup writes the dump again on every run" backup_writes_every_run
 check "a failed backup exits non-zero and keeps the dump" failed_backup_keeps_dump

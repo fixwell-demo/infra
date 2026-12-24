@@ -221,7 +221,9 @@ that). Until then nothing is backed up, whatever a Compose file says.
 
 The worked example, deployed as the project `backup-demo`, is
 [`examples/backup-demo/deploy/compose.yml`](../examples/backup-demo/deploy/compose.yml):
-a database with a `reset` and a `backup` service and no route. In short:
+a database with a `reset` and a `backup` service and no route. There `backup` has
+a database account of its own that can only read, which `reset` creates. The
+shorter form, with one account:
 
 Add a service named `backup` and a volume with the label `fixwell.backup=true`
 that it mounts:

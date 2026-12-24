@@ -5,10 +5,10 @@ name: backup-demo
 # The two one-off services: clients of `db` that hold nothing of their own.
 x-client: &client
   image: &postgres postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
-  # POSTGRES_PASSWORD, the one secret. It is read in the container, so it is not
-  # written into the installed Compose file.
+  # The two passwords. They are read in the container, so they are not written into
+  # the installed Compose file.
   env_file: .env
-  environment:
+  environment: &connection
     PGHOST: db
     PGUSER: demo
     PGDATABASE: demo
@@ -47,7 +47,9 @@ services:
       timeout: 3s
       retries: 12
 
-  # Every night: puts the fixtures back. All data is made up, and the same on every run.
+  # Every night: puts the fixtures back, as the administrator of this database, and
+  # makes sure that the account of `backup` exists and can only read. All data is
+  # made up, and the same on every run.
   reset:
     <<: *client
     profiles: [reset]
@@ -55,6 +57,7 @@ services:
       - sh
       - -c
       - |
+        : "$${BACKUP_DB_PASSWORD:?}"
         PGPASSWORD="$$POSTGRES_PASSWORD" exec psql -q -v ON_ERROR_STOP=1 --single-transaction <<'SQL'
         SET client_min_messages = warning;
 
@@ -97,13 +100,29 @@ services:
                4500 + (n * 1375) % 30000,
                DATE '2026-01-05' + n
         FROM generate_series(1, 28) AS n;
+
+        -- psql takes the password from the environment and quotes it itself, so it
+        -- is neither in this text nor in the arguments of a process.
+        \getenv backup_password BACKUP_DB_PASSWORD
+        SELECT 'CREATE ROLE demo_backup'
+        WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'demo_backup') \gexec
+        ALTER ROLE demo_backup WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+          NOREPLICATION NOBYPASSRLS PASSWORD :'backup_password';
+        GRANT pg_read_all_data TO demo_backup;
+        -- Otherwise every account may still create temporary tables.
+        REVOKE TEMPORARY ON DATABASE demo FROM PUBLIC;
         SQL
 
   # Every night, before the reset: dumps the database into the volume that is
-  # uploaded. A failed or empty dump keeps the previous one.
+  # uploaded. A failed or empty dump keeps the previous one. Its account is created
+  # by `reset`, so it fails until that has run once.
   backup:
     <<: *client
     profiles: [backup]
+    environment:
+      <<: *connection
+      PGUSER: demo_backup
+      POSTGRES_PASSWORD: "" # the administrator's, which .env would also hand over
     volumes:
       # A new volume takes its owner from this directory of the image, so that the
       # non-root user can write to it.
@@ -114,7 +133,7 @@ services:
       - |
         set -eu
         cd /var/lib/postgresql
-        PGPASSWORD="$$POSTGRES_PASSWORD" pg_dump --file=db.sql.tmp
+        PGPASSWORD="$$BACKUP_DB_PASSWORD" pg_dump --file=db.sql.tmp
         test -s db.sql.tmp
         mv db.sql.tmp db.sql
 
