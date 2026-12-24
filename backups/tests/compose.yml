@@ -45,6 +45,7 @@ services:
     environment:
       PGPASSWORD: ${PG_PASSWORD:?}
       FIXWELL_TEST_DUMP_FAIL: ${FIXWELL_TEST_DUMP_FAIL:-0}
+      FIXWELL_TEST_DUMP_SECONDS: ${FIXWELL_TEST_DUMP_SECONDS:-0}
     volumes:
       - dump:/dump
     command:
@@ -52,6 +53,8 @@ services:
       - -c
       - |
         set -euo pipefail
+        # Keeps a run busy, for the check that a second one is refused.
+        sleep "$$FIXWELL_TEST_DUMP_SECONDS"
         if [ "$$FIXWELL_TEST_DUMP_FAIL" = 1 ]; then
           echo "dump failure requested" >&2
           exit 1

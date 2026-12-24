@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Asks every project for a dump, then uploads the labelled volumes to the restic
-# repository. Exits 0 only if every dump and every step succeeded.
+# repository. Exits 0 only if every dump and every step succeeded, and 75 without
+# doing anything if another run holds the lock. A snapshot of a complete run is
+# tagged "nightly", any other "partial".
 #
 #   FIXWELL_BACKUP_ENV            settings file (/opt/fixwell/backups/.env)
 #   FIXWELL_ROOT                  directory holding the projects (/opt/fixwell)
 #   FIXWELL_BACKUP_LOG            run log (/var/lib/fixwell/backup-runs.jsonl)
 #   FIXWELL_BACKUP_VOLUME_FILTER  extra `docker volume ls` filter (none)
 #   FIXWELL_BACKUP_DOCKER_ARGS    replaces the restic container's `--network bridge`
+#   FIXWELL_BACKUP_MAX_AGE_MINUTES  how recently a volume must have been written (60)
 set -euo pipefail
 
 # shellcheck source=backups/common.sh
@@ -14,6 +17,10 @@ set -euo pipefail
 
 ROOT=${FIXWELL_ROOT:-/opt/fixwell}
 LOG=${FIXWELL_BACKUP_LOG:-/var/lib/fixwell/backup-runs.jsonl}
+MAX_AGE=${FIXWELL_BACKUP_MAX_AGE_MINUTES:-60}
+# A symlink whose target is the holder's pid: made and filled in one step, so it
+# is never seen without its owner, and portable where flock is not.
+LOCK=$(dirname "$LOG")/backup.lock
 
 result=failed
 snapshot=""
@@ -23,15 +30,46 @@ bytes_added=0
 failed_projects=""
 problems=0
 
+lock_is_live() {
+  local pid
+  pid=$(readlink "$LOCK") || return 1
+  # The name is checked too: after a reboot the pid may belong to something else.
+  case $(ps -p "$pid" -o command= 2>/dev/null) in
+    *fixwell-backup*) return 0 ;;
+  esac
+  return 1
+}
+
+take_lock() {
+  local taken=1
+  ln -sn "$$" "$LOCK" 2>/dev/null && return 0
+  # A killed run leaves its lock behind. Only one run at a time may replace it, or
+  # a second one could delete the lock that the first has just taken.
+  lock_is_live && return 1
+  mkdir "$LOCK.takeover" 2>/dev/null || return 1
+  if ! lock_is_live; then
+    rm -f "$LOCK"
+    ln -sn "$$" "$LOCK" && taken=0
+  fi
+  rmdir "$LOCK.takeover"
+  return "$taken"
+}
+
 # Runs on every exit, so that a run that stopped half way is on record too.
 finish() {
   local code=$?
-  mkdir -p "$(dirname "$LOG")" &&
-    printf '{"time":"%s","result":"%s","snapshot":"%s","volumes":%d,"files":%d,"bytes_added":%d,"duration_seconds":%d,"failed_projects":[%s]}\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$result" "$snapshot" "$volumes" "$files" \
-      "$bytes_added" "$SECONDS" "$failed_projects" >>"$LOG" || code=1
+  printf '{"time":"%s","result":"%s","snapshot":"%s","volumes":%d,"files":%d,"bytes_added":%d,"duration_seconds":%d,"failed_projects":[%s]}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$result" "$snapshot" "$volumes" "$files" \
+    "$bytes_added" "$SECONDS" "$failed_projects" >>"$LOG" || code=1
+  [ "$(readlink "$LOCK")" != "$$" ] || rm -f "$LOCK"
   exit "$code"
 }
+# A refused run leaves no line in the log: it was not a backup.
+mkdir -p "$(dirname "$LOG")"
+if ! take_lock; then
+  echo "another backup is running (lock $LOCK): nothing was done" >&2
+  exit 75
+fi
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -50,6 +88,11 @@ dump_failed() {
 # A number or hexadecimal id from restic's JSON summary.
 field() {
   sed -n "s/.*\"$1\":\"\{0,1\}\([0-9a-f]*\).*/\1/p" <<<"$summary"
+}
+
+[[ $MAX_AGE =~ ^[0-9]+$ ]] || {
+  echo "FIXWELL_BACKUP_MAX_AGE_MINUTES is not a number of minutes: $MAX_AGE" >&2
+  exit 1
 }
 
 load_settings
@@ -85,17 +128,28 @@ fi
 # belong to other users (database dumps, uploads) without being able to write them.
 READ_ALL=(--cap-add DAC_READ_SEARCH)
 
-# A dump that wrote nothing and still exited 0 leaves its volume without data.
+# A dump that wrote nothing and still exited 0 leaves its volume without data. A
+# dump that did not run at all (renamed service, moved Compose file) leaves the
+# previous one in place: a volume must also hold something written recently.
 # shellcheck disable=SC2016
-empty=$(docker run --rm --network none --read-only --cap-drop ALL "${READ_ALL[@]}" \
-  --security-opt no-new-privileges "${mounts[@]}" --entrypoint sh "$RESTIC_IMAGE" -c '
+report=$(docker run --rm --network none --read-only --cap-drop ALL "${READ_ALL[@]}" \
+  --security-opt no-new-privileges "${mounts[@]}" -e MAX_AGE="$MAX_AGE" \
+  --entrypoint sh "$RESTIC_IMAGE" -c '
     for dir in /data/*; do
-      found=$(find "$dir" -type f -size +0) || exit 1
-      [ -n "$found" ] || echo "${dir##*/}"
+      any=$(find "$dir" -type f -size +0) || exit 1
+      fresh=$(find "$dir" -type f -size +0 -mmin "-$MAX_AGE") || exit 1
+      if [ -z "$any" ]; then
+        echo "empty ${dir##*/}"
+      elif [ -z "$fresh" ]; then
+        echo "stale ${dir##*/}"
+      fi
     done')
-for name in $empty; do
-  problem "volume $name holds no data"
-done
+while read -r state name; do
+  case $state in
+    empty) problem "volume $name holds no data" ;;
+    stale) problem "volume $name holds no fresh data (nothing written in $MAX_AGE minutes)" ;;
+  esac
+done <<<"$report"
 
 # 10 is restic's "there is no repository". A wrong password or an unreachable
 # store must not lead to an init.
@@ -110,20 +164,34 @@ fi
 # Removes only stale locks, such as the one a killed run leaves behind.
 restic_run -- unlock
 
+# Retention and a default restore look at "nightly" only, so that a snapshot with
+# missing or old data never takes the place of a complete one.
+tag=nightly
+[ "$problems" = 0 ] || tag=partial
 status=0
 output=$(restic_run "${READ_ALL[@]}" "${mounts[@]}" -- \
-  backup --json --quiet --host fixwell --tag nightly /data) || status=$?
+  backup --json --quiet --host fixwell --tag "$tag" /data) || status=$?
 summary=$(grep '"message_type":"summary"' <<<"$output") || summary=""
-snapshot=$(field snapshot_id)
-snapshot=${snapshot:0:8}
+id=$(field snapshot_id)
+snapshot=${id:0:8}
 files=$(field total_files_processed)
 bytes_added=$(field data_added_packed)
 [ "$status" = 0 ] || problem "restic backup exited with status $status"
 [ -n "$snapshot" ] || exit 1
-echo "snapshot $snapshot: $volumes volume(s), $files file(s), $bytes_added bytes added"
+# restic can save a snapshot and still fail (status 3: files it could not read).
+# Changing a tag gives the snapshot a new id.
+if [ "$status" != 0 ] && [ "$tag" = nightly ]; then
+  tag=partial
+  if ! changed=$(restic_run -- tag --json --set partial "$id"); then
+    echo "snapshot $snapshot is incomplete but still tagged nightly" >&2
+    exit 1
+  fi
+  id=$(sed -n 's/.*"new_snapshot_id":"\([0-9a-f]*\)".*/\1/p' <<<"$changed")
+  snapshot=${id:0:8}
+fi
+echo "snapshot $snapshot ($tag): $volumes volume(s), $files file(s), $bytes_added bytes added"
 
-# Retention keeps one snapshot a day, the newest: after a partial run that would
-# throw away a good snapshot from earlier the same day.
+# Nothing is pruned on the strength of an incomplete run.
 if [ "$problems" = 0 ]; then
   restic_run -- forget --host fixwell --tag nightly \
     --keep-daily 7 --keep-weekly 4 --keep-monthly 3 --prune

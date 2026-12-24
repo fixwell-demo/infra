@@ -14,6 +14,7 @@ OTHER=$PROJECT-other
 DUMP=${PROJECT}_dump
 PGDATA=${PROJECT}_pgdata
 EMPTY=${PROJECT}_empty
+STALE=${PROJECT}_stale
 MARKER=marion.quillby@example.com
 
 if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")$(
@@ -27,6 +28,8 @@ TMP=$(mktemp -d) || exit 1
 ROOT=$TMP/root
 STACK=$ROOT/demo/compose.yml
 LOG=$TMP/log/backup-runs.jsonl
+LOCK=$TMP/log/backup.lock
+HOLDER=""
 ENV_FILE=$TMP/restic.env
 
 compose() {
@@ -35,6 +38,7 @@ compose() {
 
 cleanup() {
   local ids
+  [ -z "$HOLDER" ] || kill "$HOLDER" 2>/dev/null
   ids=$(docker ps -aq --filter "label=fixwell.test=$PROJECT")
   # shellcheck disable=SC2086
   [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1
@@ -58,8 +62,23 @@ unset RESTIC_REPOSITORY RESTIC_PASSWORD RESTIC_COMPRESSION AWS_ACCESS_KEY_ID AWS
 
 PASSWORD=$(secret)
 S3_KEY=$(secret)
-mkdir -p "$ROOT/demo" "$ROOT/other" "$TMP/no-projects" || exit 1
+mkdir -p "$ROOT/demo" "$ROOT/other" "$ROOT/backups" "$TMP/no-projects" "$TMP/shim" || exit 1
 cp "$BACKUPS/tests/compose.yml" "$STACK" || exit 1
+# A Compose file without a dump service, here the one that pins restic under the
+# most confusing name it could get, must be passed over.
+cp "$BACKUPS/compose.restic.yml" "$ROOT/backups/compose.yml" || exit 1
+# Stands in for docker to make `restic backup` report unreadable files (status 3)
+# after it has saved the snapshot.
+FIXWELL_TEST_DOCKER=$(command -v docker) || exit 1
+export FIXWELL_TEST_DOCKER
+cat >"$TMP/shim/docker" <<'SHIM'
+#!/bin/sh
+"$FIXWELL_TEST_DOCKER" "$@"
+status=$?
+case " $* " in *" backup --json "*) exit 3 ;; esac
+exit "$status"
+SHIM
+chmod +x "$TMP/shim/docker" || exit 1
 (
   umask 077
   printf 'PG_PASSWORD=%s\nS3_ACCESS_KEY=fixwell-test\nS3_SECRET_KEY=%s\n' "$(secret)" "$S3_KEY" >"$ROOT/demo/.env"
@@ -114,7 +133,7 @@ script() {
 # restic as the operator would run it, to look at the repository.
 restic() {
   local image
-  image=$(docker compose -f "$BACKUPS/images.yml" config --images) || return 1
+  image=$(docker compose -f "$BACKUPS/compose.restic.yml" config --images) || return 1
   # shellcheck disable=SC2086
   docker run --rm $NETNS --env-file "$ENV_FILE" ${RESTIC_DOCKER_ARGS:-} "$image" "$@"
 }
@@ -162,7 +181,21 @@ log_string() {
 }
 
 snapshot_ids() {
-  restic snapshots --json | grep -o '"short_id":"[0-9a-f]*"' | cut -d'"' -f4
+  restic snapshots --json "$@" | grep -o '"short_id":"[0-9a-f]*"' | cut -d'"' -f4
+}
+
+tagged() {
+  local ids
+  ids=$(snapshot_ids --tag "$1") && grep -qx "$2" <<<"$ids"
+}
+
+log_lines() {
+  wc -l <"$LOG" | tr -d ' '
+}
+
+labelled_volume() {
+  docker volume create --label fixwell.backup=true \
+    --label "com.docker.compose.project=$PROJECT" "$1" >/dev/null
 }
 
 volume_exists() {
@@ -189,6 +222,8 @@ BACKED_UP=0
 FIRST_SNAPSHOT=""
 FIRST_BYTES=0
 RESTORED=""
+COMPLETE=""
+PARTIAL=""
 
 seeded() {
   sql <"$BACKUPS/tests/seed.sql" >"$TMP/last" 2>&1 || return 1
@@ -202,7 +237,8 @@ backup_succeeds() {
   compose run --rm -T backup bash -c 'head -c 4194304 /dev/urandom >/dump/job-photos.bin' \
     </dev/null >"$TMP/last" 2>&1 || return 1
   script fixwell-backup || return 1
-  [ "$(wc -l <"$LOG" | tr -d ' ')" = 1 ] || return 1
+  ! grep -Eq '(dumping|dump failed:) backups' "$TMP/last" || return 1
+  [ "$(log_lines)" = 1 ] || return 1
   [ "$(log_string result)" = ok ] && [ "$(log_number volumes)" = 1 ] || return 1
   [ "$(log_number files)" -gt 0 ] || return 1
   FIRST_SNAPSHOT=$(log_string snapshot)
@@ -308,6 +344,7 @@ retention_applied() {
   done
   [ "$(snapshot_ids | wc -l | tr -d ' ')" = $((before + 13)) ] || return 1
   script fixwell-backup || return 1
+  COMPLETE=$(log_string snapshot)
   # The newest of today and of the six newest old days; what the weekly and monthly
   # rules keep is among them.
   count=$(snapshot_ids | wc -l | tr -d ' ')
@@ -321,24 +358,99 @@ failed_dump_is_a_failure() {
   local before
   [ "$BACKED_UP" = 1 ] || return 1
   before=$(snapshot_ids | wc -l | tr -d ' ') || return 1
+  # Tells the snapshot of this run apart from the complete ones.
+  compose run --rm -T backup bash -c 'echo partial >/dump/only-in-partial' \
+    </dev/null >"$TMP/last" 2>&1 || return 1
   ! FIXWELL_TEST_DUMP_FAIL=1 script fixwell-backup || return 1
   grep -q 'dump failure requested' "$TMP/last" || return 1
   grep -q 'other-project-dumped' "$TMP/last" || return 1
   [ "$(log_string result)" = failed ] || return 1
   grep -q '"failed_projects":\["demo"\]' <<<"$(last_log)" || return 1
+  PARTIAL=$(log_string snapshot)
+  compose run --rm -T backup rm /dump/only-in-partial </dev/null >"$TMP/last" 2>&1 || return 1
   # The rest is still backed up, and no earlier snapshot is given up for it.
-  [ "$(snapshot_ids | wc -l | tr -d ' ')" = $((before + 1)) ]
+  [ "$(snapshot_ids | wc -l | tr -d ' ')" = $((before + 1)) ] || return 1
+  tagged partial "$PARTIAL" && ! tagged nightly "$PARTIAL"
+}
+
+default_restore_is_complete() {
+  local default=${PROJECT}_default chosen=${PROJECT}_chosen
+  [ -n "$PARTIAL" ] || return 1
+  script fixwell-restore "$DUMP" --into "$default" || return 1
+  in_volumes -v "$default:/v:ro" -- 'test -s /v/db.sql && test ! -e /v/only-in-partial' || return 1
+  # Asked for by id, the partial snapshot is still there to take.
+  script fixwell-restore "$DUMP" --snapshot "$PARTIAL" --into "$chosen" || return 1
+  in_volumes -v "$chosen:/v:ro" -- 'test -e /v/only-in-partial'
+}
+
+retention_keeps_the_complete_one() {
+  local complete partial
+  [ -n "$COMPLETE" ] && [ -n "$PARTIAL" ] || return 1
+  # Moved to one past day, the partial one an hour after the complete one. The
+  # older snapshots are there, so neither is kept merely for being the oldest.
+  restic rewrite --forget --new-time "2025-12-15 02:00:00" "$COMPLETE" >"$TMP/last" 2>&1 || return 1
+  restic rewrite --forget --new-time "2025-12-15 03:00:00" "$PARTIAL" >"$TMP/last" 2>&1 || return 1
+  complete=$(restic snapshots --compact | awk '/2025-12-15 02:00:00/ { print $1 }')
+  partial=$(restic snapshots --compact | awk '/2025-12-15 03:00:00/ { print $1 }')
+  [ -n "$complete" ] && [ -n "$partial" ] || return 1
+  script fixwell-backup || return 1
+  tagged nightly "$complete" && tagged partial "$partial"
+}
+
+restic_error_leaves_partial() {
+  local before id
+  [ "$BACKED_UP" = 1 ] || return 1
+  before=$(snapshot_ids --tag nightly) || return 1
+  ! PATH="$TMP/shim:$PATH" script fixwell-backup || return 1
+  grep -q 'restic backup exited with status 3' "$TMP/last" || return 1
+  [ "$(log_string result)" = failed ] || return 1
+  id=$(log_string snapshot)
+  tagged partial "$id" && [ "$(snapshot_ids --tag nightly)" = "$before" ]
 }
 
 empty_volume_is_a_failure() {
   local status=0
   [ "$BACKED_UP" = 1 ] || return 1
-  docker volume create --label fixwell.backup=true \
-    --label "com.docker.compose.project=$PROJECT" "$EMPTY" >/dev/null || return 1
+  labelled_volume "$EMPTY" || return 1
   script fixwell-backup || status=$?
   docker volume rm "$EMPTY" >/dev/null || return 1
   [ "$status" != 0 ] && grep -q "volume $EMPTY holds no data" "$TMP/last" &&
     [ "$(log_string result)" = failed ]
+}
+
+stale_volume_is_a_failure() {
+  local status=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  labelled_volume "$STALE" || return 1
+  in_volumes -v "$STALE:/v" -- 'echo old >/v/db.sql && touch -d "2020-01-01 00:00:00" /v/db.sql' || return 1
+  script fixwell-backup || status=$?
+  docker volume rm "$STALE" >/dev/null || return 1
+  [ "$status" != 0 ] && grep -q "volume $STALE holds no fresh data" "$TMP/last" &&
+    [ "$(log_string result)" = failed ] && tagged partial "$(log_string snapshot)"
+}
+
+second_run_refused() {
+  local lines status=0 tries=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  lines=$(log_lines)
+  FIXWELL_TEST_DUMP_SECONDS=15 "$BACKUPS/fixwell-backup" >"$TMP/holder" 2>&1 &
+  HOLDER=$!
+  until [ -L "$LOCK" ] || [ "$tries" -ge 50 ]; do
+    tries=$((tries + 1))
+    sleep 0.2
+  done
+  script fixwell-backup || status=$?
+  [ "$status" = 75 ] && grep -q 'another backup is running' "$TMP/last" || return 1
+  [ "$(log_lines)" = "$lines" ] || return 1
+  # The first run is not disturbed, and releases the lock.
+  status=0
+  wait "$HOLDER" || status=$?
+  HOLDER=""
+  cat "$TMP/holder" >>"$TMP/output"
+  [ "$status" = 0 ] && [ "$(log_lines)" = $((lines + 1)) ] && [ ! -L "$LOCK" ] || return 1
+  # A lock left by a run that no longer exists is taken over.
+  ln -s 999999 "$LOCK" || return 1
+  script fixwell-backup && [ ! -L "$LOCK" ]
 }
 
 nothing_is_a_failure() {
@@ -366,7 +478,12 @@ check "data is identical" data_identical
 check "second backup is incremental" second_backup_incremental
 check "retention is applied" retention_applied
 check "failed dump is not a success" failed_dump_is_a_failure
+check "default restore skips the partial snapshot" default_restore_is_complete
+check "retention never prefers a partial snapshot" retention_keeps_the_complete_one
+check "restic error leaves a partial snapshot" restic_error_leaves_partial
 check "empty volume is not a success" empty_volume_is_a_failure
+check "stale volume is not a success" stale_volume_is_a_failure
+check "second run is refused while one is running" second_run_refused
 check "nothing to back up is a failure" nothing_is_a_failure
 check "no secret in output" no_secret_in_output
 

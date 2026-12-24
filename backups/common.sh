@@ -37,9 +37,9 @@ load_settings() {
   done
 }
 
-# The image reference has one home: images.yml next to this file.
+# The image reference has one home: compose.restic.yml next to this file.
 restic_image() {
-  docker compose --env-file /dev/null -f "$(dirname "${BASH_SOURCE[0]}")/images.yml" config --images
+  docker compose --env-file /dev/null -f "$(dirname "${BASH_SOURCE[0]}")/compose.restic.yml" config --images
 }
 
 # restic_run [docker run options] -- [restic arguments]

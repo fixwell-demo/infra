@@ -11,7 +11,7 @@ not done yet.
 | `fixwell-backup` | Dump, upload, apply retention, check |
 | `fixwell-restore` | Restore one volume into a new volume |
 | `common.sh` | Settings and the restic container, used by both |
-| `images.yml` | The pinned restic image |
+| `compose.restic.yml` | The pinned restic image |
 | `restic.env.example` | Names of the settings |
 | `tests/` | The restore test |
 
@@ -60,11 +60,20 @@ runs every `backup` service, and uploads all labelled volumes as one snapshot.
 - The bucket must exist already. The repository inside it is created on the first
   run. With a bucket name that does not exist, restic keeps retrying for several
   minutes before it gives up.
-- It exits non-zero if a dump fails, a labelled volume holds no data, there is no
-  labelled volume, or restic reports an error. What could be read is still
-  uploaded after a failed dump or for an empty volume.
-- Retention keeps 7 daily, 4 weekly and 3 monthly snapshots. It is skipped on a
-  run that was not complete, so such a run never replaces a good snapshot.
+- It exits non-zero if a dump fails, a labelled volume holds no data or no fresh
+  data, there is no labelled volume, or restic reports an error. What could be
+  read is still uploaded.
+- Fresh means that the volume holds a non-empty file modified in the last
+  `FIXWELL_BACKUP_MAX_AGE_MINUTES` (60). A dump service must therefore write
+  something new on every run, and all dumps together must finish within that time.
+- A complete run tags its snapshot `nightly`; any other run tags it `partial`.
+- Retention keeps 7 daily, 4 weekly and 3 monthly `nightly` snapshots, and runs
+  only after a complete run. `partial` snapshots are never removed automatically:
+  after fixing the cause, delete them with `restic forget <id>`.
+- Only one run at a time: a second one exits with status 75, does nothing and
+  writes no log line. The lock is `backup.lock` beside the run log; one left by a
+  killed run is taken over. (A `backup.lock.takeover` directory left behind by a
+  run killed during that takeover has to be removed by hand.)
 - Each run appends one JSON line to `/var/lib/fixwell/backup-runs.jsonl`:
 
 ```json
@@ -77,12 +86,20 @@ a command line. The container has a read-only filesystem and one capability,
 `DAC_READ_SEARCH`, to read other users' files; a restore gets the capabilities
 needed to recreate their ownership and modes.
 
+**The restic containers run as root**, unlike the services on the server. Backup
+has to read files that belong to other users, and a restore has to recreate their
+owners; a non-root user gets no effective capability from `docker run`
+(`--cap-add` with `--user` leaves it unable to read a private file). What limits
+it: a read-only root filesystem, every capability dropped but the one (backup) or
+four (restore) named above, `no-new-privileges`, volumes mounted read-only for a
+backup, and only a new, empty volume mounted writable for a restore.
+
 **Keep a copy of the repository password somewhere other than the server.**
 
 ## Restore
 
 ```sh
-fixwell-restore myproject_dump                      # latest snapshot
+fixwell-restore myproject_dump                      # latest complete snapshot
 fixwell-restore myproject_dump --snapshot 1a2b3c4d  # a chosen one
 fixwell-restore myproject_dump --into myproject_dump_check
 ```
@@ -105,8 +122,9 @@ server, removes the database and dump volumes, restores, and checks that the row
 files, owners and modes are identical. It also checks that the stored objects do
 not contain the data in plain text, that a wrong password is refused, that a
 restore cannot overwrite, that a second backup sends only what changed, that
-retention removes old snapshots, that failures are reported as failures and that
-no secret is printed.
+retention removes old snapshots, that failures and stale data are reported as
+failures, that an incomplete run never displaces a complete one, that two runs
+cannot overlap and that no secret is printed.
 
 It does not exercise Cloudflare R2 itself: TLS, its credentials and its behaviour
 have to be proven by the first run on the server.

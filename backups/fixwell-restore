@@ -3,7 +3,9 @@
 #
 #   fixwell-restore <volume> [--snapshot <id>] [--into <new-volume>]
 #
-# It never writes into a volume that already exists. Settings as in fixwell-backup.
+# Without --snapshot it takes the latest complete ("nightly") snapshot; an id may
+# also name a "partial" one. It never writes into a volume that already exists.
+# Settings as in fixwell-backup.
 set -euo pipefail
 
 # shellcheck source=backups/common.sh
