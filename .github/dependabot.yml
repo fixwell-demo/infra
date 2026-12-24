@@ -27,3 +27,11 @@ updates:
     directory: /traefik
     schedule:
       interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /backups
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /backups/tests
+    schedule:
+      interval: weekly

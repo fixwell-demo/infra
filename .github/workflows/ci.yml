@@ -54,6 +54,7 @@ jobs:
       - run: make test-traefik
 
   deploy-policy:
+  backup:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -71,6 +72,7 @@ jobs:
           chmod +x ~/.docker/cli-plugins/docker-compose
           docker compose version
       - run: make test-deploy-policy
+      - run: make test-backup
 
   molecule:
     runs-on: ubuntu-latest

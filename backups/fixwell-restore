@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Restores one volume from a snapshot into a new volume and prints its name.
+#
+#   fixwell-restore <volume> [--snapshot <id>] [--into <new-volume>]
+#
+# Without --snapshot it takes the latest complete ("nightly") snapshot; an id may
+# also name a "partial" one. It never writes into a volume that already exists.
+# Settings as in fixwell-backup.
+set -euo pipefail
+
+# shellcheck source=backups/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+
+usage() {
+  echo "usage: fixwell-restore <volume> [--snapshot <id>] [--into <new-volume>]" >&2
+  exit 2
+}
+
+fail() {
+  echo "$1" >&2
+  exit 1
+}
+
+VOLUME_NAME='^[a-zA-Z0-9][a-zA-Z0-9_.-]+$'
+volume=""
+snapshot=latest
+target=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --snapshot) [ $# -ge 2 ] || usage; snapshot=$2; shift 2 ;;
+    --into) [ $# -ge 2 ] || usage; target=$2; shift 2 ;;
+    -*) usage ;;
+    *) [ -z "$volume" ] || usage; volume=$1; shift ;;
+  esac
+done
+[ -n "$volume" ] || usage
+target=${target:-$volume-restored-$(date -u +%Y%m%d%H%M%S)}
+[[ $volume =~ $VOLUME_NAME ]] || fail "not a volume name: $volume"
+[[ $target =~ $VOLUME_NAME ]] || fail "not a volume name: $target"
+[[ $snapshot =~ ^(latest|[0-9a-f]{8,64})$ ]] || fail "not a snapshot id: $snapshot"
+
+refuse_existing="volume $target already exists; a restore never writes into an existing volume"
+if docker volume inspect "$target" >/dev/null 2>&1; then
+  fail "$refuse_existing"
+fi
+
+load_settings
+RESTIC_IMAGE=$(restic_image)
+
+# Including a path that is not there restores nothing and succeeds, so look first.
+# The host and tag filters apply to "latest" only.
+listing=$(restic_run -- ls --json --host fixwell --tag nightly "$snapshot" "/data/$volume")
+grep -qF "\"path\":\"/data/$volume\"" <<<"$listing" ||
+  fail "snapshot $snapshot has no volume $volume"
+# Restore the snapshot that was looked at, even if a newer one appears meanwhile.
+id=$(sed -n '/"message_type":"snapshot"/s/.*"id":"\([0-9a-f]*\)".*/\1/p' <<<"$listing")
+[ -n "$id" ] || fail "could not read the snapshot id"
+
+# `volume create` succeeds for a volume that exists, but does not relabel it: the
+# label proves this run made it.
+nonce="$$-$RANDOM-$(date +%s)"
+docker volume create --label "fixwell.restore=$nonce" "$target" >/dev/null
+[ "$(docker volume inspect -f '{{index .Labels "fixwell.restore"}}' "$target")" = "$nonce" ] ||
+  fail "$refuse_existing"
+
+remove_partial() {
+  docker volume rm "$target" >/dev/null || echo "could not remove the partial volume $target" >&2
+}
+trap remove_partial EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Restoring the directory /data/<volume> itself, onto the new volume, brings back
+# the owner and mode of the volume's root as well as those of its contents. The
+# capabilities are what it takes to recreate files of other users.
+restic_run --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
+  --tmpfs /restore -v "$target:/restore/data/$volume" -- \
+  restore "$id" --target /restore --include "/data/$volume" >&2
+
+trap - EXIT
+echo "$target"

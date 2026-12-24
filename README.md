@@ -42,6 +42,7 @@ its source and tests are.
 | `ansible/` | Playbook, roles (base, docker, traefik, deploy), Molecule test and example inventory |
 | `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
 | `docs/` | [How a project is deployed onto the server](docs/deploying-a-project.md) |
+| `backups/` | Nightly backup and restore scripts with a restore test, not installed yet ([details](backups/README.md)) |
 | `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
 | `Makefile` | Entry point for every check, used locally and in CI |
 | `.github/` | CI workflow and Dependabot settings |
@@ -69,6 +70,8 @@ the dashboard and the Docker socket are not exposed. It removes the stack afterw
 
 `make test` also runs `make test-deploy-policy`, which needs Docker Compose 5 or later and jq: it checks which
 Compose files the server's deploy script accepts, without starting containers.
+`make test` also runs `make test-backup`, which backs up a seeded PostgreSQL database
+to a local S3 server, destroys it, restores it and compares the rows.
 
 `make test` also runs `make test-ansible`, which applies the Ansible roles to a
 throwaway Ubuntu 24.04 container (privileged, with systemd and its own Docker),

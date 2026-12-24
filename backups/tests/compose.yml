@@ -1,0 +1,74 @@
+# The stack behind restore.sh: a local S3 server, a database and its dump service.
+name: fixwell-backup-test
+
+# No Docker network is created: the S3 server sits on the default bridge and the
+# other containers share its network namespace, so everything talks over
+# 127.0.0.1. No host port is published.
+
+services:
+  s3:
+    image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
+    network_mode: bridge
+    # Objects are stored as plain files, so the test can search what was uploaded.
+    command: ["--health", "/health", "posix", "/data"]
+    environment:
+      ROOT_ACCESS_KEY: ${S3_ACCESS_KEY:?}
+      ROOT_SECRET_KEY: ${S3_SECRET_KEY:?}
+    volumes:
+      - s3data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7070/health"]
+      interval: 1s
+      retries: 30
+
+  postgres:
+    image: &postgres postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    network_mode: "service:s3"
+    depends_on:
+      - s3
+    environment:
+      POSTGRES_USER: fixwell
+      POSTGRES_DB: fixwell
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "fixwell"]
+      interval: 1s
+      retries: 60
+
+  backup:
+    profiles: [backup]
+    image: *postgres
+    network_mode: "service:s3"
+    environment:
+      PGPASSWORD: ${PG_PASSWORD:?}
+      FIXWELL_TEST_DUMP_FAIL: ${FIXWELL_TEST_DUMP_FAIL:-0}
+      FIXWELL_TEST_DUMP_SECONDS: ${FIXWELL_TEST_DUMP_SECONDS:-0}
+    volumes:
+      - dump:/dump
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        # Keeps a run busy, for the check that a second one is refused.
+        sleep "$$FIXWELL_TEST_DUMP_SECONDS"
+        if [ "$$FIXWELL_TEST_DUMP_FAIL" = 1 ]; then
+          echo "dump failure requested" >&2
+          exit 1
+        fi
+        pg_dump -h 127.0.0.1 -U fixwell -d fixwell > /dump/db.sql.tmp
+        mv /dump/db.sql.tmp /dump/db.sql
+        # Another user's private files, as a real dump may be.
+        chown -R postgres:postgres /dump
+        chmod 0750 /dump
+        chmod 0600 /dump/db.sql
+
+volumes:
+  s3data:
+  pgdata:
+  dump:
+    labels:
+      fixwell.backup: "true"

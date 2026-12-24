@@ -38,6 +38,6 @@ entries:
     status: planned
     url:
     try:
-    source:
-    tests:
+    source: backups/
+    tests: backups/tests/restore.sh
     runs:

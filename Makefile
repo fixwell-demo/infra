@@ -23,7 +23,7 @@ $(STAMP): requirements.txt
 
 check: fmt validate tftest tflint ansible-lint shellcheck trivy gitleaks audit ## Run every static check
 
-test: test-deploy-policy test-traefik test-ansible ## Run every test that starts containers
+test: test-deploy-policy test-traefik test-backup test-ansible ## Run every test that starts containers
 
 fmt: ## Check Terraform formatting
 	$(TOOL) terraform fmt -check -recursive -diff
@@ -87,7 +87,7 @@ ansible-lint: $(STAMP) ## Lint the Ansible code
 	PATH="$(CURDIR)/$(VENV)/bin:$$PATH" ANSIBLE_CONFIG=ansible/ansible.cfg ansible-lint ansible
 
 shellcheck: ## Lint the shell scripts
-	git ls-files -z --cached --others --exclude-standard '*.sh' 'ansible/roles/*/files/fixwell-*' | xargs -0 $(TOOL) shellcheck
+	git ls-files -z --cached --others --exclude-standard '*.sh' 'ansible/roles/*/files/fixwell-*' 'backups/fixwell-*' | xargs -0 $(TOOL) shellcheck
 
 # Scanners that walk a directory get a copy of the files that are tracked or not
 # ignored, so files such as .env never reach them and a laptop sees what CI sees.
@@ -123,7 +123,10 @@ test-deploy-policy: ## Check which Compose files the deploy script accepts (no c
 test-traefik: ## Start the local Traefik stack and check headers, rate limit and exposure
 	bash traefik/tests/headers.sh
 
-.PHONY: test-ansible
+.PHONY: test-ansible test-backup
+
+test-backup: ## Back up a seeded database, destroy it, restore it and compare
+	bash backups/tests/restore.sh
 
 # Molecule and its playbooks call ansible tools by name, hence the venv on PATH.
 test-ansible: $(STAMP) ## Converge the Ansible roles twice in a throwaway container and verify it
