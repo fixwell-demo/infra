@@ -1,0 +1,69 @@
+---
+- name: Install what the Docker repository and modules need
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - python3-debian
+      - python3-requests
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Add Docker's apt repository
+  ansible.builtin.deb822_repository:
+    name: docker
+    types: [deb]
+    uris: "{{ docker_repository_url }}"
+    suites: "{{ ansible_facts['distribution_release'] }}"
+    components: [stable]
+    architectures: "{{ docker_architectures[ansible_facts['architecture']] }}"
+    signed_by: "{{ docker_repository_url }}/gpg"
+  register: docker_repository
+
+# A new repository is invisible until the package lists are fetched again.
+- name: Refresh the package lists after adding the repository # noqa: no-handler
+  ansible.builtin.apt:
+    update_cache: true
+  when: docker_repository is changed
+
+- name: Install Docker Engine and its plugins
+  ansible.builtin.apt:
+    name:
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-ce
+      - docker-ce-cli
+      - docker-compose-plugin
+    state: present
+
+- name: Configure the Docker daemon
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    content: "{{ docker_daemon_config | to_nice_json }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/bin/dockerd --validate --config-file=%s
+  notify: Restart Docker
+
+- name: Enable Docker
+  ansible.builtin.systemd_service:
+    name: docker
+    enabled: true
+    state: started
+
+- name: Apply the daemon configuration now
+  ansible.builtin.meta: flush_handlers
+
+- name: Create the shared network of the published services
+  community.docker.docker_network:
+    name: "{{ docker_edge_network }}"
+    driver: bridge
+
+- name: Create the directory the projects are deployed to
+  ansible.builtin.file:
+    path: "{{ docker_root_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"

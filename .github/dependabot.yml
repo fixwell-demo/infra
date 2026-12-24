@@ -11,6 +11,8 @@ updates:
       interval: weekly
     ignore:
       # 2.22 needs a newer Python than the one in .python-version.
+      - dependency-name: ansible
+        versions: [">=15"]
       - dependency-name: ansible-core
         versions: [">=2.22"]
   - package-ecosystem: terraform

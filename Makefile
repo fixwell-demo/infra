@@ -23,7 +23,7 @@ $(STAMP): requirements.txt
 
 check: fmt validate tftest tflint ansible-lint shellcheck trivy gitleaks audit ## Run every static check
 
-test: test-traefik ## Run every test that starts containers
+test: test-traefik test-ansible ## Run every test that starts containers
 
 fmt: ## Check Terraform formatting
 	$(TOOL) terraform fmt -check -recursive -diff
@@ -84,7 +84,8 @@ trivy: ## Scan for insecure configuration
 	set -o pipefail; $(TREE) \
 		| $(TOOL) --entrypoint sh trivy -c '$(UNPACK) && trivy config \
 			--skip-check-update --skip-version-check --disable-telemetry \
-			--exit-code 1 --severity HIGH,CRITICAL .'
+			--exit-code 1 --severity HIGH,CRITICAL \
+			--ignorefile .trivyignore.yaml .'
 
 # A linked worktree keeps its history outside the mounted directory: say that the
 # history scan is skipped there instead of reporting zero commits as clean.
@@ -102,3 +103,9 @@ audit: $(STAMP) ## Check the Python dependencies for known vulnerabilities
 
 test-traefik: ## Start the local Traefik stack and check headers, rate limit and exposure
 	bash traefik/tests/headers.sh
+
+.PHONY: test-ansible
+
+# Molecule and its playbooks call ansible tools by name, hence the venv on PATH.
+test-ansible: $(STAMP) ## Converge the Ansible roles twice in a throwaway container and verify it
+	cd ansible && PATH="$(CURDIR)/$(VENV)/bin:$$PATH" molecule test

@@ -1,6 +1,7 @@
 ---
 - name: Configure the Fixwell server
   hosts: fixwell
+  become: true
   pre_tasks:
     - name: Require Ubuntu 24.04
       ansible.builtin.assert:
@@ -11,3 +12,7 @@
           This playbook supports Ubuntu 24.04 only; the target runs
           {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}.
         quiet: true
+  roles:
+    - base
+    - docker
+    - traefik

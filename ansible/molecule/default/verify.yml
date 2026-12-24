@@ -1,0 +1,217 @@
+---
+- name: Verify the configured server
+  hosts: fixwell
+  gather_facts: false
+  vars:
+    verify_key: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/admin_key"
+  tasks:
+    - name: 1. Read the effective sshd settings
+      ansible.builtin.command: /usr/sbin/sshd -T
+      register: verify_sshd
+      changed_when: false
+
+    - name: 1. Sshd allows only key logins by the admin user
+      ansible.builtin.assert:
+        that:
+          - "'passwordauthentication no' in verify_sshd.stdout_lines"
+          - "'permitrootlogin no' in verify_sshd.stdout_lines"
+          - "'kbdinteractiveauthentication no' in verify_sshd.stdout_lines"
+          - "'allowusers deploy' in verify_sshd.stdout_lines"
+          - "'maxauthtries 3' in verify_sshd.stdout_lines"
+
+    - name: 1. Copy the test key to try a real login
+      ansible.builtin.copy:
+        src: "{{ verify_key }}"
+        dest: /root/verify_key
+        mode: "0600"
+
+    - name: 1. Log in to the running sshd with the admin key
+      ansible.builtin.command: >-
+        ssh -i /root/verify_key -o BatchMode=yes -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null deploy@127.0.0.1 id -un
+      register: verify_login
+      changed_when: false
+
+    - name: 1. Ask the running sshd which logins it offers
+      ansible.builtin.command: >-
+        ssh -o BatchMode=yes -o PubkeyAuthentication=no -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null deploy@127.0.0.1 true
+      register: verify_offered
+      changed_when: false
+      failed_when: verify_offered.rc != 255
+
+    - name: 1. Remove the test key
+      ansible.builtin.file:
+        path: /root/verify_key
+        state: absent
+
+    - name: 1. The admin can log in and only a key is accepted
+      ansible.builtin.assert:
+        that:
+          - verify_login.stdout == 'deploy'
+          - "'Permission denied (publickey).' in verify_offered.stderr"
+
+    - name: 2. Read the shadow entry of the admin user
+      ansible.builtin.getent:
+        database: shadow
+        key: deploy
+
+    - name: 2. Use sudo as the admin user without a password
+      ansible.builtin.command: runuser -u deploy -- sudo -n true
+      changed_when: false
+
+    - name: 2. Read the authorized keys of the admin user
+      ansible.builtin.slurp:
+        src: /home/deploy/.ssh/authorized_keys
+      register: verify_authorized
+
+    - name: 2. The password is locked and only the test key is authorized
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['getent_shadow']['deploy'][0].startswith('!')
+          - (verify_authorized.content | b64decode | trim) == (lookup('ansible.builtin.file', verify_key + '.pub') | trim)
+
+    - name: 3. Read the firewall status
+      ansible.builtin.command: ufw status verbose
+      register: verify_ufw
+      changed_when: false
+
+    - name: 3. The firewall denies by default and opens only 22 (limited), 80 and 443
+      vars:
+        # One "port action" string per rule line; IPv6 twins collapse into the same string.
+        verify_rules: >-
+          {{ verify_ufw.stdout_lines[(verify_ufw.stdout_lines.index(
+               verify_ufw.stdout_lines | select('match', '^--') | first) + 1):]
+             | select | map('regex_replace', '^(\S+)(?: \(v6\))?\s+([A-Z]+ IN)\s.*$', '\1 \2')
+             | unique | sort }}
+      ansible.builtin.assert:
+        that:
+          - "'Status: active' in verify_ufw.stdout_lines"
+          - "'Default: deny (incoming), allow (outgoing)' in verify_ufw.stdout"
+          - verify_rules == ['22/tcp LIMIT IN', '443/tcp ALLOW IN', '80/tcp ALLOW IN']
+
+    - name: 4. The fail2ban sshd jail is running
+      ansible.builtin.command: fail2ban-client status sshd
+      register: verify_jail
+      changed_when: false
+      retries: 5
+      delay: 2
+      until: verify_jail.rc == 0
+
+    - name: 4. Read the limits of the jail
+      ansible.builtin.command: "fail2ban-client get sshd {{ item }}"
+      loop: [maxretry, bantime, findtime]
+      register: verify_jail_limits
+      changed_when: false
+
+    - name: 4. The jail has the pinned limits
+      ansible.builtin.assert:
+        that: verify_jail_limits.results | map(attribute='stdout') | list == ['5', '3600', '600']
+
+    - name: 5. Read the apt configuration
+      ansible.builtin.command: apt-config dump
+      register: verify_apt
+      changed_when: false
+
+    - name: 5. Security upgrades run daily and may reboot at 04:30
+      ansible.builtin.assert:
+        that:
+          - >-
+            'APT::Periodic::Unattended-Upgrade "1";' in verify_apt.stdout_lines
+          - >-
+            'Unattended-Upgrade::Automatic-Reboot "true";' in verify_apt.stdout_lines
+          - >-
+            'Unattended-Upgrade::Automatic-Reboot-Time "04:30";' in verify_apt.stdout_lines
+
+    - name: 6. Ask the Docker daemon for its settings
+      ansible.builtin.command: docker info --format '{% raw %}{{ json . }}{% endraw %}'
+      register: verify_docker
+      changed_when: false
+
+    - name: 6. Check the Compose plugin
+      ansible.builtin.command: docker compose version
+      changed_when: false
+
+    - name: 6. Find the Traefik container
+      ansible.builtin.command: >-
+        docker ps -q --filter label=com.docker.compose.project=traefik
+        --filter label=com.docker.compose.service=traefik
+      register: verify_traefik_id
+      changed_when: false
+      failed_when: verify_traefik_id.stdout_lines | length != 1
+
+    - name: 6. Inspect the Traefik container
+      ansible.builtin.command: "docker inspect {{ verify_traefik_id.stdout }}"
+      register: verify_inspect
+      changed_when: false
+
+    - name: 6. The daemon rotates logs, restores containers and forbids new privileges
+      vars:
+        verify_info: "{{ verify_docker.stdout | from_json }}"
+        verify_logs: "{{ (verify_inspect.stdout | from_json)[0]['HostConfig']['LogConfig'] }}"
+      ansible.builtin.assert:
+        that:
+          - verify_info['LiveRestoreEnabled']
+          - "'name=no-new-privileges' in verify_info['SecurityOptions']"
+          - verify_logs['Type'] == 'json-file'
+          - verify_logs['Config']['max-size'] == '10m'
+          - verify_logs['Config']['max-file'] == '3'
+
+    - name: 7. Read the groups of the admin user
+      ansible.builtin.command: id -nG deploy
+      register: verify_groups
+      changed_when: false
+
+    - name: 7. The admin user is not in the docker group
+      ansible.builtin.assert:
+        that: "'docker' not in verify_groups.stdout.split()"
+
+    - name: 8. The edge network exists
+      ansible.builtin.command: docker network inspect edge --format '{% raw %}{{ .Driver }}{% endraw %}'
+      register: verify_edge
+      changed_when: false
+      failed_when: verify_edge.rc != 0 or verify_edge.stdout != 'bridge'
+
+    - name: 9. Look at the Traefik environment file
+      ansible.builtin.stat:
+        path: /opt/fixwell/traefik/.env
+      register: verify_env
+
+    - name: 9. Only root can read the environment file
+      ansible.builtin.assert:
+        that:
+          - verify_env.stat.mode == '0600'
+          - verify_env.stat.pw_name == 'root'
+          - verify_env.stat.gr_name == 'root'
+
+    - name: 10. Ping Traefik on the loopback admin port
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/ping
+        return_content: true
+      register: verify_ping
+
+    - name: 10. Ask for an unknown host over HTTPS
+      ansible.builtin.uri:
+        url: https://127.0.0.1/
+        validate_certs: false
+        status_code: 404
+      register: verify_https
+
+    - name: 10. List the listening TCP sockets
+      ansible.builtin.command: ss -ltnH
+      register: verify_sockets
+      changed_when: false
+
+    - name: 10. Traefik is healthy, answers and keeps the admin port on the loopback
+      vars:
+        verify_container: "{{ (verify_inspect.stdout | from_json)[0] }}"
+      ansible.builtin.assert:
+        that:
+          - verify_container['State']['Status'] == 'running'
+          - verify_container['State']['Health']['Status'] == 'healthy'
+          - verify_ping.content == 'OK'
+          - "'noindex' in verify_https.x_robots_tag"
+          # Without the userland proxy nothing listens for a published port, so the
+          # binding itself is what shows where it is reachable.
+          - verify_container['NetworkSettings']['Ports']['8080/tcp'] | map(attribute='HostIp') | list == ['127.0.0.1']
+          - verify_sockets.stdout is not search('(0\.0\.0\.0|\*|\[::\]):8080\s')

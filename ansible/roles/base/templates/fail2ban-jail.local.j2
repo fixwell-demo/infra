@@ -1,0 +1,9 @@
+# Managed by Ansible.
+[sshd]
+enabled = true
+backend = systemd
+# The unit is ssh.service on Ubuntu, not the sshd.service the stock filter names.
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd
+maxretry = {{ base_fail2ban_maxretry }}
+bantime = {{ base_fail2ban_bantime }}
+findtime = {{ base_fail2ban_findtime }}

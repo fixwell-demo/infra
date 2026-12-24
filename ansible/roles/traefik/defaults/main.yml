@@ -1,0 +1,9 @@
+---
+# acme: certificate over DNS-01, as on the server. selfsigned: no token needed.
+traefik_tls_mode: acme
+traefik_source_dir: "{{ role_path }}/../../../traefik"
+traefik_dir: "{{ fixwell_root }}/traefik"
+# Read from the environment of the machine that runs Ansible.
+traefik_cf_dns_api_token: "{{ lookup('ansible.builtin.env', 'CLOUDFLARE_API_TOKEN') }}"
+traefik_acme_email: "{{ lookup('ansible.builtin.env', 'ACME_EMAIL') }}"
+traefik_wait_timeout: 120
