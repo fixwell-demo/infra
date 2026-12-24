@@ -13,8 +13,8 @@ The server is running: it is created by the Terraform code, configured by the
 Ansible roles, and serves <https://whoami.fixwelldemo.com/> through Traefik and
 Cloudflare. That page is deployed the way every project is, as described in
 [docs/deploying-a-project.md](docs/deploying-a-project.md). The table under
-"Demonstrated features" shows what is live; the backups are tested, but switched
-off until their object store is configured.
+"Demonstrated features" shows what is live. The nightly backup runs on the server
+against an S3-compatible bucket, and a restore from it has been checked row by row.
 
 The full scope:
 
@@ -32,7 +32,7 @@ The full scope:
 | Server hardening and Docker with Ansible | live |
 | Cloudflare DNS, proxy and WAF rules as code | planned |
 | Traefik reverse proxy with automatic TLS and security headers | live |
-| Nightly encrypted backups with a tested restore | planned |
+| Nightly encrypted backups with a tested restore | live |
 
 `showcase.yml` lists each feature with its live address, how to try it, and where
 its source and tests are.
