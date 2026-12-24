@@ -9,7 +9,7 @@ STAMP := $(VENV)/.installed
 export RUN_AS := $(shell id -u):$(shell id -g)
 TOOL := docker compose -f tools/compose.yml run --rm -T
 
-.PHONY: help venv check test fmt fmt-fix validate tflint ansible-lint shellcheck trivy gitleaks audit test-traefik
+.PHONY: help venv check test fmt fmt-fix validate tftest tf-init tf-plan tf-apply inventory tflint ansible-lint shellcheck trivy gitleaks audit test-traefik
 
 help: ## Show this help
 	@awk -F':.*## ' '/^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -21,7 +21,7 @@ $(STAMP): requirements.txt
 	$(VENV)/bin/pip install --quiet --require-hashes -r requirements.txt
 	touch $@
 
-check: fmt validate tflint ansible-lint shellcheck trivy gitleaks audit ## Run every static check
+check: fmt validate tftest tflint ansible-lint shellcheck trivy gitleaks audit ## Run every static check
 
 test: test-traefik ## Run every test that starts containers
 
@@ -34,6 +34,33 @@ fmt-fix: ## Rewrite Terraform files to the canonical format
 validate: ## Validate the Terraform configuration
 	$(TOOL) terraform init -backend=false -input=false -lockfile=readonly
 	$(TOOL) terraform validate
+
+tftest: ## Test the Terraform code against mocked providers
+	$(TOOL) terraform init -backend=false -input=false -lockfile=readonly
+	$(TOOL) terraform test
+
+tf-init: ## Connect Terraform to the remote state (needs terraform/backend.hcl)
+	@test -f terraform/backend.hcl || { \
+		echo "terraform/backend.hcl is missing: copy terraform/backend.example.hcl and fill it in." >&2; exit 1; }
+	$(TOOL) terraform init -input=false -lockfile=readonly -backend-config=backend.hcl
+
+# The old plan is removed first and after a successful apply, so a plan that
+# failed to build can never leave an earlier one behind to be applied.
+tf-plan: ## Save a plan to terraform/fixwell.tfplan
+	rm -f terraform/fixwell.tfplan
+	$(TOOL) terraform plan -input=false -out=fixwell.tfplan
+
+tf-apply: ## Apply the saved plan
+	$(TOOL) terraform apply -input=false fixwell.tfplan
+	rm -f terraform/fixwell.tfplan
+
+# Assigned first, so a failed or empty output leaves no half-written inventory.
+inventory: ## Write the Ansible inventory from the Terraform outputs
+	ip="$$($(TOOL) terraform output -raw server_ipv4)" \
+		&& user="$$($(TOOL) terraform output -raw admin_user)" \
+		&& [ -n "$$ip" ] && [ -n "$$user" ] \
+		&& printf '[fixwell]\nfixwell-server ansible_host=%s ansible_user=%s\n' "$$ip" "$$user" \
+			> ansible/inventory/hosts.ini
 
 tflint: ## Lint Terraform
 	$(TOOL) tflint --init --config=/workspace/terraform/.tflint.hcl
@@ -59,8 +86,14 @@ trivy: ## Scan for insecure configuration
 			--skip-check-update --skip-version-check --disable-telemetry \
 			--exit-code 1 --severity HIGH,CRITICAL .'
 
+# A linked worktree keeps its history outside the mounted directory: say that the
+# history scan is skipped there instead of reporting zero commits as clean.
 gitleaks: ## Scan the git history and the working tree for secrets
-	$(TOOL) gitleaks git --redact --no-banner --verbose .
+	@if [ -d .git ]; then \
+		$(TOOL) gitleaks git --redact --no-banner --verbose .; \
+	else \
+		echo "gitleaks: linked worktree, history scan skipped (CI scans the history)" >&2; \
+	fi
 	set -o pipefail; $(TREE) \
 		| $(TOOL) --entrypoint sh gitleaks -c '$(UNPACK) && gitleaks dir --redact --no-banner --verbose .'
 

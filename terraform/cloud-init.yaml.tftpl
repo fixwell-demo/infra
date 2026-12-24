@@ -1,0 +1,27 @@
+#cloud-config
+# First boot only: enough to reach the server safely. Ansible does the rest.
+package_update: true
+
+users:
+  - name: ${jsonencode(admin_user)}
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ${jsonencode(ssh_public_key)}
+
+write_files:
+  # sshd keeps the first value it reads, so this file has to sort first.
+  - path: /etc/ssh/sshd_config.d/00-fixwell-bootstrap.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+
+runcmd:
+  # Ubuntu starts sshd from ssh.socket: a running service is restarted, and one
+  # that has not started yet reads the new file when the first connection arrives.
+  - [systemctl, daemon-reload]
+  - [systemctl, try-restart, ssh.service]
