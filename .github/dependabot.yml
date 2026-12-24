@@ -1,0 +1,23 @@
+---
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # 2.22 needs a newer Python than the one in .python-version.
+      - dependency-name: ansible-core
+        versions: [">=2.22"]
+  - package-ecosystem: terraform
+    directory: /terraform
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /tools
+    schedule:
+      interval: weekly

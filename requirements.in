@@ -1,0 +1,7 @@
+# Direct dependencies of the linting toolchain. After a change, regenerate the lock
+# with pip-tools under Python 3.12:
+#   pip-compile --allow-unsafe --generate-hashes --strip-extras requirements.in
+# ansible-core stays on 2.21: 2.22 needs Python 3.13.
+ansible-core==2.21.7
+ansible-lint==26.11.1
+pip-audit==2.10.1
