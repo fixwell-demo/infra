@@ -70,6 +70,7 @@ the dashboard and the Docker socket are not exposed. It removes the stack afterw
 
 `make test` also runs `make test-deploy-policy`, which needs Docker Compose 5 or later and jq: it checks which
 Compose files the server's deploy script accepts, without starting containers.
+
 `make test` also runs `make test-backup`, which backs up a seeded PostgreSQL database
 to a local S3 server, destroys it, restores it and compares the rows.
 
