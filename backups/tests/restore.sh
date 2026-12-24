@@ -117,6 +117,8 @@ export FIXWELL_BACKUP_ENV=$ENV_FILE
 export FIXWELL_ROOT=$ROOT
 export FIXWELL_BACKUP_LOG=$LOG
 export FIXWELL_BACKUP_DOCKER_ARGS=$NETNS
+# The server's default is a directory that only root can create.
+export FIXWELL_BACKUP_PROJECT_LOCK_DIR=$TMP/locks
 # Volumes that other stacks on this machine have labelled stay out of the test.
 export FIXWELL_BACKUP_VOLUME_FILTER=label=com.docker.compose.project=$PROJECT
 
@@ -453,6 +455,43 @@ second_run_refused() {
   script fixwell-backup && [ ! -L "$LOCK" ]
 }
 
+dumped_at() {
+  in_volumes -v "$DUMP:/v:ro" -- 'stat -c %y /v/db.sql'
+}
+
+# Demo is left alone and named, and the project after it is still dumped.
+demo_not_dumped() {
+  local before=$1
+  grep -q 'other-project-dumped' "$TMP/last" || return 1
+  ! grep -q 'dumping demo' "$TMP/last" || return 1
+  [ "$(log_string result)" = failed ] || return 1
+  grep -q '"failed_projects":\["demo"\]' <<<"$(last_log)" || return 1
+  [ "$(dumped_at)" = "$before" ] && tagged partial "$(log_string snapshot)"
+}
+
+unfinished_deploy_is_not_dumped() {
+  local before status=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  before=$(dumped_at) || return 1
+  : >"$ROOT/demo/.deploying" || return 1
+  script fixwell-backup || status=$?
+  rm "$ROOT/demo/.deploying" || return 1
+  [ "$status" != 0 ] && grep -q 'demo: a deploy is unfinished' "$TMP/last" && demo_not_dumped "$before"
+}
+
+locked_project_is_not_dumped() {
+  local before status=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  before=$(dumped_at) || return 1
+  # Held as fixwell-deploy holds it, on a descriptor of this shell.
+  exec 8>"$FIXWELL_BACKUP_PROJECT_LOCK_DIR/demo.lock" && flock -n 8 || return 1
+  FIXWELL_BACKUP_PROJECT_LOCK_WAIT_SECONDS=1 script fixwell-backup 8>&- || status=$?
+  exec 8>&-
+  [ "$status" != 0 ] && grep -q 'demo: still locked' "$TMP/last" && demo_not_dumped "$before" || return 1
+  # Released, it is dumped again.
+  script fixwell-backup && grep -q 'dumping demo' "$TMP/last"
+}
+
 nothing_is_a_failure() {
   [ "$BACKED_UP" = 1 ] || return 1
   docker volume rm "$DUMP" >"$TMP/last" 2>&1 && ! volume_exists "$DUMP" || return 1
@@ -484,6 +523,12 @@ check "restic error leaves a partial snapshot" restic_error_leaves_partial
 check "empty volume is not a success" empty_volume_is_a_failure
 check "stale volume is not a success" stale_volume_is_a_failure
 check "second run is refused while one is running" second_run_refused
+check "a project with an unfinished deploy is not dumped" unfinished_deploy_is_not_dumped
+if command -v flock >/dev/null; then
+  check "a project locked by a deploy is not dumped" locked_project_is_not_dumped
+else
+  echo "skip a project locked by a deploy is not dumped (no flock here)"
+fi
 check "nothing to back up is a failure" nothing_is_a_failure
 check "no secret in output" no_secret_in_output
 

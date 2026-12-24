@@ -46,6 +46,7 @@ rejects() {
 }
 
 accepts "accepts a web service with a database" fixtures/accept.yml
+accepts "accepts a project that opts into backups" fixtures/accept-backup.yml
 accepts "accepts the example project" ../../../../examples/whoami/deploy/compose.yml whoami whoami.fixwelldemo.com
 
 rejects privileged "service web: privileged is not allowed"
@@ -81,7 +82,9 @@ expect 64 "$usage" "rejects a third argument" fixtures/accept.yml demo "$sha" ex
 expect 64 "unknown project" "rejects an unknown project" fixtures/accept.yml nosuchproject "$sha"
 
 rejects hidden-profile "service tool: privileged is not allowed"
-rejects volume-bind-driver "volume data: drivers, options and labels are not allowed"
+rejects volume-bind-driver "volume data: drivers and options are not allowed"
+rejects volume-label "volume dump: the only label allowed is fixwell.backup=true"
+rejects volume-label-value "volume dump: the only label allowed is fixwell.backup=true"
 rejects volume-foreign-name "volume data: a custom name is not allowed"
 rejects network-foreign-name "network internal: a custom name is not allowed"
 rejects build 'service web: the key "build" is not allowed'

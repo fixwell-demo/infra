@@ -23,6 +23,23 @@ services:
       - traefik.http.routers.demo.entrypoints=websecure
       - traefik.http.routers.demo.tls=true
       - traefik.http.services.demo.loadbalancer.server.port=8000
+{% if app_backup | default(false) %}
+
+  backup:
+    image: "{{ verify_shell_image }}"
+    profiles: [backup]
+    # A new content on every run; the two files make it fail or hang.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        if [ -e /dump/fail ]; then exit 1; fi;
+        if [ -e /dump/hang ]; then sleep 600; fi;
+        cat /proc/sys/kernel/random/uuid > /dump/data.tmp && mv /dump/data.tmp /dump/data
+    network_mode: none
+    volumes:
+      - dump:/dump
+{% endif %}
 {% if app_reset | default(false) %}
 
   reset:
@@ -32,9 +49,18 @@ services:
     network_mode: none
     volumes:
       - marker:/data
+{% endif %}
+{% if app_reset | default(false) or app_backup | default(false) %}
 
 volumes:
+{% if app_reset | default(false) %}
   marker:
+{% endif %}
+{% if app_backup | default(false) %}
+  dump:
+    labels:
+      fixwell.backup: "true"
+{% endif %}
 {% endif %}
 
 networks:

@@ -1,0 +1,344 @@
+---
+# The nightly backup, run for real: systemd, the installed scripts, a project
+# deployed over SSH and an S3 server inside the target's own Docker.
+- name: Verify the nightly backup
+  hosts: fixwell
+  gather_facts: true
+  vars:
+    # The playbook's group_vars are not read from here.
+    fixwell_root: /opt/fixwell
+    verify_shell_image: traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
+    verify_whoami: traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44
+    # The image that the restore test uses, from its own file.
+    verify_s3_image: >-
+      {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../../../backups/tests/compose.yml')
+          | from_yaml).services.s3.image }}
+    verify_log: /var/lib/fixwell/backup-runs.jsonl
+    verify_dump: /var/lib/docker/volumes/demo_dump/_data
+  tasks:
+    # Back to what a server without an object store has.
+    - name: 27. Remove the settings file
+      ansible.builtin.file:
+        path: /opt/fixwell/backups/.env
+        state: absent
+
+    - name: 27. Apply the role with the five variables empty
+      ansible.builtin.include_role:
+        name: backups
+      vars:
+        backups_s3_endpoint: ""
+        backups_s3_bucket: ""
+        backups_s3_access_key_id: ""
+        backups_s3_secret_access_key: ""
+        backups_restic_password: ""
+
+    - name: 27. Read the switched-off server # noqa: command-instead-of-module
+      ansible.builtin.shell: |
+        systemctl show fixwell-backup.timer -p UnitFileState -p ActiveState
+        test -e /opt/fixwell/backups/.env && echo settings-exist
+        command -v fixwell-backup
+        command -v fixwell-restore
+      register: verify_off
+      changed_when: false
+
+    - name: 27. The scripts are installed, the timer is off and there is no settings file
+      ansible.builtin.assert:
+        that:
+          - >-
+            verify_off.stdout_lines | sort == ['/usr/local/sbin/fixwell-backup',
+            '/usr/local/sbin/fixwell-restore', 'ActiveState=inactive', 'UnitFileState=disabled']
+
+    - name: 28. Apply the role as configured
+      ansible.builtin.include_role:
+        name: backups
+
+    - name: 28. Read the state of the backup timer and service # noqa: command-instead-of-module
+      ansible.builtin.command: >-
+        systemctl show fixwell-backup.timer fixwell-backup.service
+        -p UnitFileState -p ActiveState -p TimersCalendar -p Persistent -p TimeoutStartUSec -p SuccessExitStatus
+      register: verify_timer
+      changed_when: false
+
+    - name: 28. Read the mode of the settings file
+      ansible.builtin.stat:
+        path: /opt/fixwell/backups/.env
+      register: verify_settings
+
+    - name: 28. The timer is scheduled for 02:30 UTC and only root reads the settings
+      ansible.builtin.assert:
+        that:
+          - "'UnitFileState=enabled' in verify_timer.stdout"
+          - "'ActiveState=active' in verify_timer.stdout"
+          - "'Persistent=yes' in verify_timer.stdout"
+          - "'02:30:00 UTC' in verify_timer.stdout"
+          - "'TimeoutStartUSec=1h' in verify_timer.stdout"
+          - "'SuccessExitStatus=75' in verify_timer.stdout"
+          - verify_settings.stat.mode == '0600'
+          - verify_settings.stat.pw_name == 'root'
+          - verify_settings.stat.gr_name == 'root'
+
+    - name: 28. Apply the role switched off by the caller
+      ansible.builtin.include_role:
+        name: backups
+      vars:
+        backups_enabled: false
+
+    - name: 28. Read the timer of the switched-off server # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl show fixwell-backup.timer -p UnitFileState -p ActiveState
+      register: verify_forced_off
+      changed_when: false
+
+    - name: 28. It is off and the settings stay
+      ansible.builtin.assert:
+        that:
+          - verify_forced_off.stdout_lines | sort == ['ActiveState=inactive', 'UnitFileState=disabled']
+
+    - name: 28. Switch it on again
+      ansible.builtin.include_role:
+        name: backups
+
+    - name: 29. Start an S3 server inside the target
+      ansible.builtin.shell: |
+        set -e
+        docker run -d --name verify-s3 -p 7070:7070 -v /data -e ROOT_ACCESS_KEY -e ROOT_SECRET_KEY \
+          {{ verify_s3_image }} --health /health posix /data
+        for attempt in $(seq 30); do
+          docker exec verify-s3 wget -q -O /dev/null http://127.0.0.1:7070/health && break
+          sleep 1
+        done
+        docker exec verify-s3 mkdir /data/{{ backups_s3_bucket }}
+      environment:
+        ROOT_ACCESS_KEY: "{{ backups_s3_access_key_id }}"
+        ROOT_SECRET_KEY: "{{ backups_s3_secret_access_key }}"
+      no_log: true
+      changed_when: true
+
+    - name: 29. Copy the key of the project
+      ansible.builtin.copy:
+        src: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/project_key"
+        dest: /root/project_key
+        mode: "0600"
+
+    - name: 29. Deploy a version that opts into backups
+      ansible.builtin.command:
+        argv:
+          [ssh, -i, /root/project_key, -o, BatchMode=yes, -o, StrictHostKeyChecking=no,
+           -o, UserKnownHostsFile=/dev/null, -o, LogLevel=ERROR, fixwell-ci@127.0.0.1, "{{ 'b' * 40 }}"]
+        stdin: "{{ lookup('ansible.builtin.template', 'deploy-compose.yml.j2', template_vars={'app_backup': true}) }}"
+      changed_when: true
+
+    - name: 29. Read the running service before the backups
+      ansible.builtin.command: docker inspect demo-demo-1 --format '{% raw %}{{ .Id }}{% endraw %}'
+      register: verify_service
+      changed_when: false
+
+    - name: 30. Run the backup unit # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl start fixwell-backup.service
+      changed_when: true
+
+    - name: 30. Read the run log
+      ansible.builtin.command: tail -n 1 {{ verify_log }}
+      register: verify_run
+      changed_when: false
+
+    - name: 30. Read what was dumped
+      ansible.builtin.command: cat {{ verify_dump }}/data
+      register: verify_dumped
+      changed_when: false
+
+    - name: 30. The run is complete and holds the one labelled volume
+      vars:
+        verify_line: "{{ verify_run.stdout | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - verify_line.result == 'ok'
+          - verify_line.volumes == 1
+          - verify_line.failed_projects == []
+          - verify_dumped.stdout | length == 36
+
+    - name: 31. Lose the dump and restore it into a new volume
+      ansible.builtin.shell: |
+        set -e
+        echo lost > {{ verify_dump }}/data
+        fixwell-restore demo_dump --into demo_dump_check >/dev/null
+        cat /var/lib/docker/volumes/demo_dump_check/_data/data
+      register: verify_restored
+      changed_when: true
+
+    - name: 31. The restored content is what was backed up
+      ansible.builtin.assert:
+        that: verify_restored.stdout == verify_dumped.stdout
+
+    - name: 32. Make the dump service fail
+      ansible.builtin.file:
+        path: "{{ verify_dump }}/fail"
+        state: touch
+        mode: "0644"
+
+    - name: 32. Run the backup unit with a failing dump # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl start fixwell-backup.service
+      register: verify_failing
+      changed_when: false
+      failed_when: false
+
+    - name: 32. Read the run log of the failed run
+      ansible.builtin.command: tail -n 1 {{ verify_log }}
+      register: verify_failed_run
+      changed_when: false
+
+    - name: 32. The unit fails and the log names the project
+      vars:
+        verify_line: "{{ verify_failed_run.stdout | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - verify_failing.rc != 0
+          - verify_line.result == 'failed'
+          - verify_line.failed_projects == ['demo']
+
+    - name: 33. Mark a deploy of the project as unfinished
+      ansible.builtin.shell: |
+        set -e
+        rm {{ verify_dump }}/fail
+        echo untouched > {{ verify_dump }}/data
+        : > /opt/fixwell/demo/.deploying
+        systemctl reset-failed fixwell-backup.service
+      changed_when: true
+
+    - name: 33. Run the backup unit with the marker # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl start fixwell-backup.service
+      register: verify_marked
+      changed_when: false
+      failed_when: false
+
+    - name: 33. Read the dump and the run log
+      ansible.builtin.shell: |
+        set -e
+        cat {{ verify_dump }}/data
+        tail -n 1 {{ verify_log }}
+        rm /opt/fixwell/demo/.deploying
+        systemctl reset-failed fixwell-backup.service
+      register: verify_marked_run
+      changed_when: true
+
+    - name: 33. The marked project is not dumped and is named
+      vars:
+        verify_line: "{{ verify_marked_run.stdout_lines[1] | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - verify_marked.rc != 0
+          - verify_marked_run.stdout_lines[0] == 'untouched'
+          - verify_line.failed_projects == ['demo']
+
+    # Held as fixwell-deploy and fixwell-reset hold it.
+    - name: 34. Back up while the project is locked
+      ansible.builtin.shell: |
+        set -e
+        exec 9>/run/fixwell-deploy/demo.lock
+        flock -n 9
+        status=0
+        FIXWELL_BACKUP_PROJECT_LOCK_WAIT_SECONDS=2 fixwell-backup 9>&- 2>&1 || status=$?
+        echo "status $status"
+        cat {{ verify_dump }}/data
+        tail -n 1 {{ verify_log }}
+      args:
+        executable: /bin/bash
+      register: verify_locked
+      changed_when: true
+
+    - name: 34. The locked project is not dumped and is named
+      vars:
+        verify_line: "{{ verify_locked.stdout_lines[-1] | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - "'demo: still locked by a deploy or a reset, not dumped' in verify_locked.stdout_lines"
+          - "'status 1' in verify_locked.stdout_lines"
+          - verify_locked.stdout_lines[-2] == 'untouched'
+          - verify_line.failed_projects == ['demo']
+
+    - name: 35. Start the unit while another run holds the backup lock
+      ansible.builtin.shell: |
+        set -e
+        bash -c 'exec -a fixwell-backup sleep 60' >/dev/null 2>&1 &
+        holder=$!
+        ln -sn "$holder" /var/lib/fixwell/backup.lock
+        before=$(wc -l < {{ verify_log }})
+        status=0
+        systemctl start fixwell-backup.service || status=$?
+        kill "$holder"
+        rm /var/lib/fixwell/backup.lock
+        echo "status $status, new lines $(($(wc -l < {{ verify_log }}) - before))"
+      args:
+        executable: /bin/bash
+      register: verify_busy
+      changed_when: true
+
+    - name: 35. It is not a failure and writes no log line
+      ansible.builtin.assert:
+        that: verify_busy.stdout == 'status 0, new lines 0'
+
+    - name: 36. Make the dump hang and shorten the start timeout
+      ansible.builtin.shell: |
+        set -e
+        : > {{ verify_dump }}/hang
+        mkdir -p /etc/systemd/system/fixwell-backup.service.d
+        printf '[Service]\nTimeoutStartSec=20s\nTimeoutStopSec=10s\n' \
+          > /etc/systemd/system/fixwell-backup.service.d/verify.conf
+        systemctl daemon-reload
+      changed_when: true
+
+    - name: 36. Run the backup unit with a hanging dump # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl start fixwell-backup.service
+      register: verify_hung
+      changed_when: false
+      failed_when: false
+
+    - name: 36. Look for what the hung run left
+      ansible.builtin.shell: |
+        set -eo pipefail
+        systemctl show fixwell-backup.service -p Result
+        docker ps -q --filter label=com.docker.compose.oneoff=True | wc -l
+        rm -r /etc/systemd/system/fixwell-backup.service.d {{ verify_dump }}/hang
+        systemctl daemon-reload
+        systemctl reset-failed fixwell-backup.service
+      args:
+        executable: /bin/bash
+      register: verify_after_hang
+      changed_when: true
+
+    - name: 36. The unit timed out and no dump container is left
+      ansible.builtin.assert:
+        that:
+          - verify_hung.rc != 0
+          - verify_after_hang.stdout_lines == ['Result=timeout', '0']
+
+    - name: 37. A run after all of this is complete again # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl start fixwell-backup.service
+      changed_when: true
+
+    - name: 37. Read the journal of the unit and the running service
+      ansible.builtin.shell: |
+        set -e
+        docker inspect demo-demo-1 --format '{% raw %}{{ .Id }}{% endraw %}'
+        journalctl -u fixwell-backup.service --no-pager
+      register: verify_journal
+      changed_when: false
+
+    - name: 37. The journal shows the runs and none of the credentials
+      ansible.builtin.assert:
+        that:
+          # The backups left the deployed service alone.
+          - verify_journal.stdout_lines[0] == verify_service.stdout
+          - "'dumping demo' in verify_journal.stdout"
+          - "'snapshot ' in verify_journal.stdout"
+          - backups_s3_access_key_id not in verify_journal.stdout
+          - backups_s3_secret_access_key not in verify_journal.stdout
+          - backups_restic_password not in verify_journal.stdout
+        fail_msg: The journal of fixwell-backup.service holds a credential or lacks the runs.
+
+    - name: 37. Remove the S3 server, the restored volume and the key
+      ansible.builtin.shell: |
+        set -e
+        docker rm --force --volumes verify-s3
+        docker volume rm demo_dump_check
+        rm /root/project_key
+      changed_when: true

@@ -26,6 +26,9 @@ platforms:
     network_mode: bridge
 provisioner:
   name: ansible
+  env:
+    # verify_backups.yml includes a role by its name.
+    ANSIBLE_ROLES_PATH: ${MOLECULE_PROJECT_DIRECTORY}/roles
   inventory:
     group_vars:
       fixwell:
@@ -39,6 +42,17 @@ provisioner:
             hosts: [demo.localhost]
         # These settings are not all private to a container: some would change the host kernel.
         base_sysctl_enabled: false
+        # An S3 server that verify_backups.yml starts inside the target, with
+        # credentials made for this run.
+        backups_s3_endpoint: "http://{{ ansible_facts['default_ipv4']['address'] }}:7070"
+        backups_s3_bucket: fixwell-backups
+        backups_s3_access_key_id: fixwell-test
+        backups_s3_secret_access_key: >-
+          {{ lookup('ansible.builtin.password',
+             lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') ~ '/s3_secret chars=ascii_letters,digits length=40') }}
+        backups_restic_password: >-
+          {{ lookup('ansible.builtin.password',
+             lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') ~ '/restic_password chars=ascii_letters,digits length=40') }}
         # No Cloudflare token and no public name in the test.
         traefik_tls_mode: selfsigned
 scenario:

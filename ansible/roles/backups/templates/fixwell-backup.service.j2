@@ -1,0 +1,16 @@
+# Managed by Ansible.
+[Unit]
+Description=Back up the labelled volumes of the Fixwell projects
+Requires=docker.service
+Wants=network-online.target
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+ExecStart=/usr/local/sbin/fixwell-backup
+TimeoutStartSec={{ backups_timeout }}
+# Another run holds the lock: nothing was done and nothing is wrong.
+SuccessExitStatus=75
+# Stopping the command does not stop a dump container that ignores the signal.
+ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" != timeout ] || docker ps -q --filter label=com.docker.compose.service=backup --filter label=com.docker.compose.oneoff=True | xargs -r docker rm --force'

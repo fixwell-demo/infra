@@ -14,6 +14,7 @@ in the project's own repository and one CI job.
 | Project directory | `/opt/fixwell/<project>/` (root only) holding `compose.yml`, `.image-tag` and `.env` |
 | Deploy entry point | one SSH key per project that can do exactly one thing: deploy that project |
 | Nightly reset | at 03:00 UTC the server runs each project's `reset` service, if it has one |
+| Nightly backup | at 02:30 UTC, for projects that opt in ([Backups](#backups)); off until the object store is configured |
 | Log rotation | Docker's `json-file` driver, 10 MB × 3 files per container |
 
 ## What a project provides
@@ -180,7 +181,7 @@ Anything not listed here is refused. Keys starting with `x-` are free to use.
 | service volumes | named volumes declared at the top level, anonymous volumes, `tmpfs`; no bind mounts, so no host paths and no Docker socket |
 | `env_file` | the project's own `.env` |
 | networks | the external network `edge`, and the project's own bridge networks; no custom `name`, addresses or aliases |
-| top-level volumes | plain `name:` entries; no `external`, drivers or options |
+| top-level volumes | plain `name:` entries, and the label `fixwell.backup=true` ([Backups](#backups)); no other label, no `external`, drivers or options |
 | `traefik.` labels, in lower case | `enable`, `docker.network=edge`; routers: `rule`, `entrypoints=websecure`, `tls=true`, `service`, `middlewares` (the project's own, or `csp-baseline@file`); services: `loadbalancer.server.port`, `server.scheme`, `passhostheader`, `healthcheck.path`, `.interval`, `.timeout`; middlewares: `ratelimit`, `stripprefix` |
 
 So there is no `privileged`, `cap_add`, `devices`, `ports`, `volumes_from`, `build`,
@@ -205,6 +206,73 @@ docker compose run --rm -T reset
 
 every night at 03:00 UTC, or at the next start if the server was off then. The
 service restores the project's data to its fixtures and exits 0. Give it `profiles: [reset]` so a normal `up` does not start it.
+
+## Backups
+
+**Backups are off until the object store is configured** (the infra side does
+that). Until then nothing is backed up, whatever a Compose file says.
+
+### Opting in
+
+Add a service named `backup` and a volume with the label `fixwell.backup=true`
+that it mounts:
+
+```yaml
+services:
+  backup:
+    profiles: [backup]   # not started by `docker compose up`
+    image: postgres:17
+    env_file: .env
+    networks: [internal]
+    volumes:
+      - dump:/dump
+    command:
+      - sh
+      - -c
+      - PGPASSWORD="$$POSTGRES_PASSWORD" pg_dump -h db -U app app > /dump/db.sql.tmp && mv /dump/db.sql.tmp /dump/db.sql
+
+volumes:
+  dump:
+    labels:
+      fixwell.backup: "true"
+```
+
+- Only labelled volumes are uploaded. Never label the database's own volume:
+  copying the files of a running database does not give a usable backup.
+- The `backup` service writes a fresh dump, and any files worth keeping such as
+  uploads, into the volume **on every run**, and exits 0. It exits non-zero when it
+  fails. Write to a temporary name and rename, so a failure keeps the previous dump.
+- A volume that is empty, or holds no non-empty file written in the last hour,
+  fails the run.
+- Docker sets the label only when it creates a volume. Adding it to a volume that
+  already exists does nothing: use a new volume for the dumps.
+- A volume that is no longer written to still carries its label and fails every
+  run. Ask the infra side to remove it when you drop or rename it.
+
+### When it runs
+
+Daily at 02:30 UTC, before the nightly reset, or at the next start if the server
+was off then. The server runs `docker compose run --rm -T backup` for each
+project that has the service, then uploads all labelled volumes, encrypted, as one
+snapshot. All dumps and the upload have one hour together.
+
+A project that is being deployed or reset is waited for, for up to ten minutes.
+If it is still busy, or an earlier deploy of it was interrupted and not undone
+yet, it is not dumped and the run is recorded as failed, naming the project.
+
+### Retention
+
+7 daily, 4 weekly and 3 monthly snapshots of complete runs. A run in which
+anything failed is kept separately, is never removed automatically, and does not
+cause older snapshots to be removed.
+
+### Restoring
+
+Restores are done by the infra side, on the server: ask for one, naming the
+project and volume. A volume is restored into a **new** volume, never over an
+existing one, so the running data is not touched; loading it back into the
+project is a separate step, agreed with you. [`backups/README.md`](../backups/README.md)
+has the commands.
 
 ## Addresses
 

@@ -3,8 +3,9 @@
 Nightly, encrypted backups with [restic](https://restic.net) to S3-compatible
 storage (Cloudflare R2), and a restore that never overwrites.
 
-The scripts and their test are here; installing them on the server with a timer is
-not done yet.
+The scripts and their test are here; the Ansible role
+[`backups`](../ansible/roles/backups/README.md) installs them on the server with a
+nightly timer. The timer stays off until the object store is configured.
 
 | File | Purpose |
 |---|---|
@@ -70,6 +71,11 @@ runs every `backup` service, and uploads all labelled volumes as one snapshot.
 - Retention keeps 7 daily, 4 weekly and 3 monthly `nightly` snapshots, and runs
   only after a complete run. `partial` snapshots are never removed automatically:
   after fixing the cause, delete them with `restic forget <id>`.
+- On the server, each project is dumped while holding the lock that the deploy and
+  reset scripts take (`/run/fixwell-deploy/<project>.lock`, waiting up to
+  `FIXWELL_BACKUP_PROJECT_LOCK_WAIT_SECONDS`, 600). A project that stays locked, or
+  has the deploy script's `.deploying` marker, is not dumped and counts as a failed
+  dump. Where there is no `flock`, only the marker is checked.
 - Only one run at a time: a second one exits with status 75, does nothing and
   writes no log line. The lock is `backup.lock` beside the run log; one left by a
   killed run is taken over. (A `backup.lock.takeover` directory left behind by a
@@ -121,7 +127,8 @@ Load it into an empty database. Remove the restored volume afterwards.
 server, removes the database and dump volumes, restores, and checks that the rows,
 files, owners and modes are identical. It also checks that the stored objects do
 not contain the data in plain text, that a wrong password is refused, that a
-restore cannot overwrite, that a second backup sends only what changed, that
+restore cannot overwrite, that a project with an unfinished deploy or (where
+`flock` exists) a held lock is not dumped, that a second backup sends only what changed, that
 retention removes old snapshots, that failures and stale data are reported as
 failures, that an incomplete run never displaces a complete one, that two runs
 cannot overlap and that no secret is printed.
