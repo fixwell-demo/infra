@@ -28,9 +28,15 @@ entries:
     runs:
   - skill: cloudflare-dns-waf
     title: Cloudflare DNS, proxy and WAF rules as code
-    status: planned
-    url:
-    try:
+    status: live
+    url: https://whoami.fixwelldemo.com/
+    try: >-
+      Ask for https://whoami.fixwelldemo.com/.env or /xmlrpc.php: Cloudflare answers 403
+      before the request reaches the server, while /.well-known/ paths still pass. Ask for
+      the http:// address and you are redirected to https://. Request /wp-login.php more
+      than ten times in ten seconds and the next answers are 429 for ten seconds. The DNS
+      records, the strict TLS mode and these rules are all created by the code in
+      terraform/.
     source: terraform/
     tests: terraform/tests/zone.tftest.hcl
     runs:

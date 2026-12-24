@@ -30,7 +30,7 @@ The full scope:
 |---|---|
 | Server, firewall and DNS as Terraform code | live |
 | Server hardening and Docker with Ansible | live |
-| Cloudflare DNS, proxy and WAF rules as code | planned |
+| Cloudflare DNS, proxy and WAF rules as code | live |
 | Traefik reverse proxy with automatic TLS and security headers | live |
 | Nightly encrypted backups with a tested restore | live |
 
