@@ -13,7 +13,7 @@ variable "domain" {
 variable "subdomains" {
   description = "Hosts under the domain that point at the server. The apex is always included."
   type        = set(string)
-  default     = ["site", "app", "api", "flows", "ai", "chain"]
+  default     = ["site", "app", "api", "flows", "ai", "chain", "whoami"]
   nullable    = false
 
   validation {

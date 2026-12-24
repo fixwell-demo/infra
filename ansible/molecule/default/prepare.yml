@@ -1,15 +1,16 @@
 ---
-- name: Create a throwaway SSH key pair for the test
+- name: Create throwaway SSH key pairs for the test
   hosts: localhost
   connection: local
   gather_facts: false
   tasks:
-    - name: Generate the key pair in the scenario's temporary directory
+    - name: Generate the key pairs in the scenario's temporary directory
       community.crypto.openssh_keypair:
-        path: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/admin_key"
+        path: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/{{ item }}"
         type: ed25519
         comment: molecule-test
         mode: "0600"
+      loop: [admin_key, project_key]
 
 - name: Wait for the target to boot
   hosts: fixwell
@@ -24,3 +25,13 @@
       retries: 10
       delay: 2
       until: prepare_boot.stdout in ['running', 'degraded']
+
+    # What cloud-init leaves on a new server; the base role has to remove it.
+    - name: Write the sshd settings of a first boot
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/00-fixwell-bootstrap.conf
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+        mode: "0644"

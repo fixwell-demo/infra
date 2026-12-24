@@ -32,6 +32,7 @@ crash.log
 # Ansible
 *.retry
 **/inventory/hosts.ini
+ansible/inventory/known_hosts
 vault-password*
 
 # Tooling

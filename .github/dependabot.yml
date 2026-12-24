@@ -28,6 +28,10 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: docker-compose
+    directory: /examples/whoami/deploy
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
     directory: /backups
     schedule:
       interval: weekly

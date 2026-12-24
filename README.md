@@ -39,9 +39,11 @@ its source and tests are.
 | Path | Contents |
 |---|---|
 | `terraform/` | Server, firewall and DNS records, with tests (not applied yet) |
-| `ansible/` | Playbook, roles (base, docker, traefik), Molecule test and example inventory |
+| `ansible/` | Playbook, roles (base, docker, traefik, deploy), Molecule test and example inventory |
 | `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
+| `docs/` | [How a project is deployed onto the server](docs/deploying-a-project.md) |
 | `backups/` | Nightly backup and restore scripts with a restore test, not installed yet ([details](backups/README.md)) |
+| `examples/whoami/` | The smallest project that can be deployed, registered as `whoami` |
 | `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
 | `Makefile` | Entry point for every check, used locally and in CI |
 | `.github/` | CI workflow and Dependabot settings |
@@ -67,13 +69,17 @@ starts the Traefik stack on local ports with a sample service behind it and chec
 the redirect to HTTPS, the no-index and security headers, the rate limit, and that
 the dashboard and the Docker socket are not exposed. It removes the stack afterwards.
 
+`make test` also runs `make test-deploy-policy`, which needs Docker Compose 5 or later and jq: it checks which
+Compose files the server's deploy script accepts, without starting containers.
+
 `make test` also runs `make test-backup`, which backs up a seeded PostgreSQL database
 to a local S3 server, destroys it, restores it and compares the rows.
 
 `make test` also runs `make test-ansible`, which applies the Ansible roles to a
 throwaway Ubuntu 24.04 container (privileged, with systemd and its own Docker),
 applies them again to prove nothing changes, and checks SSH, the firewall,
-fail2ban, Docker and Traefik inside it.
+fail2ban, Docker and Traefik inside it. It then deploys a sample project over SSH,
+breaks it on purpose to check the rollback, and runs the nightly reset.
 
 ## Provisioning
 
@@ -83,9 +89,14 @@ These need real tokens in `.env` and `terraform/backend.hcl` (copied from
 - `make tf-init` connects Terraform to the remote state.
 - `make tf-plan` saves a plan; `make tf-apply` applies that saved plan and nothing else.
 - `make inventory` writes the Ansible inventory from the Terraform outputs.
+- `make provision` runs the Ansible playbook against that server
+  (`ARGS='--check --diff'` passes arguments to `ansible-playbook`).
 
 The administrator name and SSH key are installed on first boot only. Changing
 either variable later does not change the server; rotate keys with Ansible.
+
+[Deploying a project](docs/deploying-a-project.md) is the contract for everything
+that runs on the server.
 
 ## Configuration
 

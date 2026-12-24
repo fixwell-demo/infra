@@ -1,0 +1,42 @@
+services:
+  demo:
+    image: "{{ app_image | default(verify_whoami) }}"
+    command: ["--name={{ app_version | default('v1') }}", "--port=8000"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    env_file: .env
+{% if app_privileged | default(false) %}
+    privileged: true
+{% endif %}
+    networks: [edge]
+    healthcheck:
+      # The image holds nothing but the binary: asking for help exits 0.
+      test: ["CMD", "/whoami", "{{ app_check | default('-help') }}"]
+      interval: 2s
+      retries: 2
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.demo.rule=Host(`demo.localhost`)
+      - traefik.http.routers.demo.entrypoints=websecure
+      - traefik.http.routers.demo.tls=true
+      - traefik.http.services.demo.loadbalancer.server.port=8000
+{% if app_reset | default(false) %}
+
+  reset:
+    image: "{{ verify_shell_image }}"
+    profiles: [reset]
+    entrypoint: ["sh", "-c", "printf {{ app_reset_value | default('reset-ran') }} > /data/marker"]
+    network_mode: none
+    volumes:
+      - marker:/data
+
+volumes:
+  marker:
+{% endif %}
+
+networks:
+  edge:
+    external: true

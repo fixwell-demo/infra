@@ -1,4 +1,37 @@
 ---
 # Non-secret values shared by the roles.
 fixwell_admin_user: deploy
+# May only deploy projects (role deploy).
+fixwell_deploy_user: fixwell-ci
+# Everyone sshd lets in.
+base_ssh_allow_users:
+  - "{{ fixwell_admin_user }}"
+  - "{{ fixwell_deploy_user }}"
 fixwell_root: /opt/fixwell
+# The projects that may be deployed, each with the public half of its own deploy
+# key and the only hosts its routes may claim.
+deploy_projects:
+  - name: hub
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGM50PI0sdfC7cih/3E6ox/iNdIUlEfeOlXWV0VsUugV hub-deploy
+    hosts: [fixwelldemo.com]
+  - name: website
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM73GkrrMAbLv5GVaHTkhI1D5jYLk2Y62eBx1sUwJU50 website-deploy
+    hosts: [site.fixwelldemo.com]
+  - name: ops-app
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJsw9axRHaHlwB/FBIrsDSFOmwXwBaRaHwCE7rLxDlk0 ops-app-deploy
+    hosts: [app.fixwelldemo.com]
+  - name: dispatch-api
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICB5dnc4kWnRVs4Jmr0aWcBDhsqmnxwXUQvcLoDGbNlm dispatch-api-deploy
+    hosts: [api.fixwelldemo.com]
+  - name: automation
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEnUx6I8higGiq2PzvY+6drMp/mqzUbRFML0R2qXIKwW automation-deploy
+    hosts: [flows.fixwelldemo.com]
+  - name: ai-desk
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPblVmzFKgIRUhQ6Oijg7TSmqeTdCdbtndCZYHt8gi2A ai-desk-deploy
+    hosts: [ai.fixwelldemo.com]
+  - name: escrow-contracts
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEzwtcBS0n/DnC5xYEyATVgDXqUH3Htfez16A4OOA0f8 escrow-contracts-deploy
+    hosts: [chain.fixwelldemo.com]
+  - name: whoami
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII+0KideF8/1oQByK5T/3YIpqgCmiKMsdExJbqu5/nzo whoami-deploy
+    hosts: [whoami.fixwelldemo.com]

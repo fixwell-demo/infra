@@ -47,7 +47,8 @@ run "one_proxied_a_record_per_host" {
       "flows.fixwelldemo.com",
       "ai.fixwelldemo.com",
       "chain.fixwelldemo.com",
-    ]) && length(cloudflare_dns_record.host) == 7
+      "whoami.fixwelldemo.com",
+    ]) && length(cloudflare_dns_record.host) == 8
     error_message = "Expected one record for the apex and each default subdomain."
   }
 
@@ -80,11 +81,11 @@ run "extra_subdomain_adds_one_record" {
   command = plan
 
   variables {
-    subdomains = ["site", "app", "api", "flows", "ai", "chain", "status"]
+    subdomains = ["site", "app", "api", "flows", "ai", "chain", "whoami", "status"]
   }
 
   assert {
-    condition     = length(cloudflare_dns_record.host) == 8 && cloudflare_dns_record.host["status"].name == "status.fixwelldemo.com"
+    condition     = length(cloudflare_dns_record.host) == 9 && cloudflare_dns_record.host["status"].name == "status.fixwelldemo.com"
     error_message = "One more subdomain must add exactly one record."
   }
 }

@@ -3,11 +3,14 @@
 Hardens an Ubuntu 24.04 server: an admin user with key-only login and passwordless
 sudo, sshd settings, ufw, fail2ban, unattended security upgrades, sysctl and UTC.
 
-`base_admin_authorized_keys` (a list of public keys) is required. The role stops
-before changing anything while it is empty, and removes keys that are not listed.
-Set it in the inventory or with `-e`.
+`base_admin_authorized_keys` (a list of public keys) is required. It defaults to
+the key in the controller's `TF_VAR_ssh_public_key`; set it in the inventory or
+with `-e` to use others. The role stops before changing anything while it is empty,
+and removes keys that are not listed.
 
-SSH is limited to the admin user. The server's first boot (cloud-init) already
+SSH is limited to `base_ssh_allow_users`: the admin user, and here the deploy user
+(`group_vars/all.yml`). The role removes the sshd settings of the first boot, which
+would otherwise take precedence over its own. The server's first boot (cloud-init) already
 creates that user and disables root login, so connect as that user. The role
 refuses to run when `ansible_user` is neither it nor `root`; `make inventory`
 sets `ansible_user` and `fixwell_admin_user` to the same name.
