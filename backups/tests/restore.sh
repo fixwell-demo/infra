@@ -1,0 +1,373 @@
+#!/usr/bin/env bash
+# Backs up a seeded database with fixwell-backup, destroys it, restores it with
+# fixwell-restore and compares. A local S3 server stands in for the real store.
+# Needs docker with compose v2. Works with bash 3.2.
+# The check functions are called by name through check().
+# shellcheck disable=SC2329
+set -u
+set -o pipefail
+
+BACKUPS=$(cd "$(dirname "$0")/.." && pwd) || exit 1
+
+PROJECT=fixwell-backup-test
+OTHER=$PROJECT-other
+DUMP=${PROJECT}_dump
+PGDATA=${PROJECT}_pgdata
+EMPTY=${PROJECT}_empty
+MARKER=marion.quillby@example.com
+
+if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")$(
+  docker ps -aq --filter "label=fixwell.test=$PROJECT")$(
+  docker volume ls -q --filter "name=^${PROJECT}_")" ]; then
+  echo "A $PROJECT stack already exists; remove it before running this test." >&2
+  exit 1
+fi
+
+TMP=$(mktemp -d) || exit 1
+ROOT=$TMP/root
+STACK=$ROOT/demo/compose.yml
+LOG=$TMP/log/backup-runs.jsonl
+ENV_FILE=$TMP/restic.env
+
+compose() {
+  docker compose -f "$STACK" --profile '*' "$@"
+}
+
+cleanup() {
+  local ids
+  ids=$(docker ps -aq --filter "label=fixwell.test=$PROJECT")
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1
+  [ ! -f "$STACK" ] || compose down --volumes --remove-orphans --timeout 5 >/dev/null 2>&1
+  # The restored volumes and the empty one are not part of the Compose file.
+  ids=$(docker volume ls -q --filter "name=^${PROJECT}_")
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker volume rm $ids >/dev/null 2>&1
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+secret() {
+  od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+# Settings in the caller's environment would win over the test's own file.
+unset RESTIC_REPOSITORY RESTIC_PASSWORD RESTIC_COMPRESSION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+
+PASSWORD=$(secret)
+S3_KEY=$(secret)
+mkdir -p "$ROOT/demo" "$ROOT/other" "$TMP/no-projects" || exit 1
+cp "$BACKUPS/tests/compose.yml" "$STACK" || exit 1
+(
+  umask 077
+  printf 'PG_PASSWORD=%s\nS3_ACCESS_KEY=fixwell-test\nS3_SECRET_KEY=%s\n' "$(secret)" "$S3_KEY" >"$ROOT/demo/.env"
+  # Compression off: a string missing from the object store is then hidden by
+  # encryption, not merely by zstd.
+  cat >"$ENV_FILE" <<SETTINGS
+RESTIC_REPOSITORY=s3:http://127.0.0.1:7070/fixwell-backups
+RESTIC_PASSWORD=$PASSWORD
+RESTIC_COMPRESSION=off
+AWS_ACCESS_KEY_ID=fixwell-test
+AWS_SECRET_ACCESS_KEY=$S3_KEY
+SETTINGS
+)
+PG_PASSWORD=$(sed -n 's/^PG_PASSWORD=//p' "$ROOT/demo/.env")
+
+# A second project, sorted after the first, to see that the run goes on past a failure.
+image=$(compose config --images | grep -m 1 '^postgres:')
+cat >"$ROOT/other/compose.yml" <<OTHER_STACK
+name: $OTHER
+services:
+  backup:
+    image: $image
+    network_mode: none
+    command: [echo, other-project-dumped]
+OTHER_STACK
+
+compose up -d --wait --wait-timeout 180 s3 postgres >"$TMP/up.log" 2>&1 || cat "$TMP/up.log" >&2
+S3_ID=$(compose ps -q s3)
+# The bucket exists beforehand, as it does in production; to this server a bucket
+# is a directory. The repository inside it is left to fixwell-backup.
+compose exec -T s3 mkdir /data/fixwell-backups >"$TMP/up.log" 2>&1 || cat "$TMP/up.log" >&2
+# Without an S3 server the restic containers fail at once, and so do the checks.
+NETNS="--network container:${S3_ID:-$PROJECT-no-s3} --label fixwell.test=$PROJECT"
+
+export FIXWELL_BACKUP_ENV=$ENV_FILE
+export FIXWELL_ROOT=$ROOT
+export FIXWELL_BACKUP_LOG=$LOG
+export FIXWELL_BACKUP_DOCKER_ARGS=$NETNS
+# Volumes that other stacks on this machine have labelled stay out of the test.
+export FIXWELL_BACKUP_VOLUME_FILTER=label=com.docker.compose.project=$PROJECT
+
+# Runs a backup script, keeping its output for the assertions and for the report.
+script() {
+  local name=$1 status=0
+  shift
+  "$BACKUPS/$name" "$@" >"$TMP/stdout" 2>"$TMP/stderr" || status=$?
+  cat "$TMP/stdout" "$TMP/stderr" >"$TMP/last"
+  cat "$TMP/last" >>"$TMP/output"
+  return "$status"
+}
+
+# restic as the operator would run it, to look at the repository.
+restic() {
+  local image
+  image=$(docker compose -f "$BACKUPS/images.yml" config --images) || return 1
+  # shellcheck disable=SC2086
+  docker run --rm $NETNS --env-file "$ENV_FILE" ${RESTIC_DOCKER_ARGS:-} "$image" "$@"
+}
+
+# A shell in a throwaway container: in_volumes <docker run options> -- <command>
+in_volumes() {
+  local -a options=()
+  while [ "$1" != -- ]; do
+    options[${#options[@]}]=$1
+    shift
+  done
+  shift
+  docker run --rm --network none --label "fixwell.test=$PROJECT" "${options[@]}" "$image" bash -c "$1"
+}
+
+sql() {
+  compose exec -T postgres psql -h 127.0.0.1 -U fixwell -d fixwell -v ON_ERROR_STOP=1 -Atq "$@"
+}
+
+fingerprint() {
+  local table
+  for table in customers jobs; do
+    sql -c "SELECT '$table', count(*), md5(string_agg(t::text, '' ORDER BY id)) FROM $table AS t" || return 1
+  done
+}
+
+# Owner, mode and size of everything in a volume, its root included, and the
+# content of its files.
+manifest() {
+  in_volumes -v "$1:/v:ro" -- 'set -e; cd /v
+    find . | sort | xargs stat -c "%n %u:%g %a %F"
+    find . -type f | sort | xargs sha256sum'
+}
+
+last_log() {
+  tail -n 1 "$LOG"
+}
+
+log_number() {
+  last_log | sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p"
+}
+
+log_string() {
+  last_log | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"
+}
+
+snapshot_ids() {
+  restic snapshots --json | grep -o '"short_id":"[0-9a-f]*"' | cut -d'"' -f4
+}
+
+volume_exists() {
+  docker volume inspect "$1" >/dev/null 2>&1
+}
+
+FAILED=0
+check() {
+  local name=$1
+  shift
+  : >"$TMP/last"
+  if "$@"; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name"
+    tail -n 15 "$TMP/last" | sed 's/^/     | /' >&2
+    FAILED=1
+  fi
+}
+
+# Most checks mean nothing without a good first backup: a refusal or a failure
+# would then happen for the wrong reason.
+BACKED_UP=0
+FIRST_SNAPSHOT=""
+FIRST_BYTES=0
+RESTORED=""
+
+seeded() {
+  sql <"$BACKUPS/tests/seed.sql" >"$TMP/last" 2>&1 || return 1
+  BEFORE=$(fingerprint) || return 1
+  grep -q '^customers|80|' <<<"$BEFORE" && grep -q '^jobs|130|' <<<"$BEFORE"
+}
+
+backup_succeeds() {
+  # Stands for the uploads a project keeps beside its database dump. Random, so
+  # that a second backup is small only if unchanged data is not sent again.
+  compose run --rm -T backup bash -c 'head -c 4194304 /dev/urandom >/dump/job-photos.bin' \
+    </dev/null >"$TMP/last" 2>&1 || return 1
+  script fixwell-backup || return 1
+  [ "$(wc -l <"$LOG" | tr -d ' ')" = 1 ] || return 1
+  [ "$(log_string result)" = ok ] && [ "$(log_number volumes)" = 1 ] || return 1
+  [ "$(log_number files)" -gt 0 ] || return 1
+  FIRST_SNAPSHOT=$(log_string snapshot)
+  FIRST_BYTES=$(log_number bytes_added)
+  MANIFEST=$(manifest "$DUMP") || return 1
+  [ -n "$FIRST_SNAPSHOT" ] && BACKED_UP=1
+}
+
+repository_encrypted() {
+  [ "$BACKED_UP" = 1 ] || return 1
+  in_volumes -v "$DUMP:/v:ro" -- "grep -rqaF '$MARKER' /v" || return 1
+  # grep must run and find nothing (status 1) in a store that does hold objects.
+  in_volumes -v "${PROJECT}_s3data:/v:ro" -- "
+    [ \"\$(find /v -type f -size +1000k | wc -l)\" -gt 0 ] || exit 1
+    grep -rqaF '$MARKER' /v; [ \$? = 1 ]"
+}
+
+wrong_password_refused() {
+  local status=0
+  [ "$BACKED_UP" = 1 ] && restic snapshots >"$TMP/last" 2>&1 || return 1
+  RESTIC_DOCKER_ARGS="-e RESTIC_PASSWORD=not-the-password" restic snapshots >"$TMP/last" 2>&1 || status=$?
+  # 12 is restic's "wrong password"; any other failure proves nothing.
+  [ "$status" = 12 ]
+}
+
+existing_volume_refused() {
+  local before after
+  [ "$BACKED_UP" = 1 ] || return 1
+  before=$(manifest "$DUMP") || return 1
+  ! script fixwell-restore "$DUMP" --into "$DUMP" || return 1
+  grep -q 'already exists' "$TMP/last" || return 1
+  # The live database volume is no safer a target.
+  ! script fixwell-restore "$DUMP" --into "$PGDATA" || return 1
+  grep -q 'already exists' "$TMP/last" || return 1
+  after=$(manifest "$DUMP") && [ "$before" = "$after" ]
+}
+
+unknown_volume_refused() {
+  local into=${PROJECT}_never
+  [ "$BACKED_UP" = 1 ] || return 1
+  ! script fixwell-restore "${PROJECT}_no-such-volume" --into "$into" || return 1
+  grep -q 'has no volume' "$TMP/last" && ! volume_exists "$into"
+}
+
+disaster() {
+  [ "$BACKED_UP" = 1 ] || return 1
+  compose rm --stop --force postgres >"$TMP/last" 2>&1 || return 1
+  docker volume rm "$PGDATA" "$DUMP" >"$TMP/last" 2>&1 || return 1
+  ! volume_exists "$PGDATA" && ! volume_exists "$DUMP"
+}
+
+restore_succeeds() {
+  local name
+  [ "$BACKED_UP" = 1 ] || return 1
+  script fixwell-restore "$DUMP" || return 1
+  name=$(tail -n 1 "$TMP/stdout")
+  case $name in
+    "$DUMP"-restored-[0-9]*) ;;
+    *) return 1 ;;
+  esac
+  volume_exists "$name" && RESTORED=$name
+}
+
+data_identical() {
+  local after
+  [ -n "$RESTORED" ] || return 1
+  [ "$(manifest "$RESTORED")" = "$MANIFEST" ] || return 1
+  compose up -d --wait --wait-timeout 180 postgres >"$TMP/last" 2>&1 || return 1
+  # The new database starts empty, so whatever it holds next came from the dump.
+  [ "$(sql -c "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")" = 0 ] || return 1
+  docker run --rm --network "container:$S3_ID" --label "fixwell.test=$PROJECT" \
+    -e PGPASSWORD="$PG_PASSWORD" -v "$RESTORED:/dump:ro" "$image" \
+    psql -h 127.0.0.1 -U fixwell -d fixwell -v ON_ERROR_STOP=1 -q -f /dump/db.sql >"$TMP/last" 2>&1 || return 1
+  after=$(fingerprint) && [ "$after" = "$BEFORE" ]
+}
+
+second_backup_incremental() {
+  local snapshot bytes ids
+  [ -n "$RESTORED" ] || return 1
+  # What an operator does next: put the restored files back where the project keeps them.
+  compose run --rm -T -v "$RESTORED:/restored:ro" backup cp -p /restored/job-photos.bin /dump/ \
+    </dev/null >"$TMP/last" 2>&1 || return 1
+  script fixwell-backup || return 1
+  snapshot=$(log_string snapshot)
+  bytes=$(log_number bytes_added)
+  [ -n "$snapshot" ] && [ "$snapshot" != "$FIRST_SNAPSHOT" ] || return 1
+  echo "     bytes added: first $FIRST_BYTES, second $bytes"
+  [ "$FIRST_BYTES" -gt 4000000 ] && [ "$bytes" -lt $((FIRST_BYTES / 10)) ] || return 1
+  # Both are there: retention also keeps the oldest snapshot while a rule is not full.
+  ids=$(snapshot_ids) && [ "$(wc -l <<<"$ids" | tr -d ' ')" = 2 ] || return 1
+  grep -qx "$FIRST_SNAPSHOT" <<<"$ids" && grep -qx "$snapshot" <<<"$ids" || return 1
+  restic check >"$TMP/last" 2>&1
+}
+
+retention_applied() {
+  local month dry count before
+  [ "$BACKED_UP" = 1 ] || return 1
+  before=$(snapshot_ids | wc -l | tr -d ' ') || return 1
+  # Old snapshots: one a month through 2025 and a second one on the last of those days.
+  for month in 01 02 03 04 05 06 07 08 09 10 11 12 12; do
+    RESTIC_DOCKER_ARGS="--tmpfs /data" restic backup --host fixwell --tag nightly \
+      --time "2025-$month-01 03:00:00" /data >"$TMP/last" 2>&1 || return 1
+  done
+  [ "$(snapshot_ids | wc -l | tr -d ' ')" = $((before + 13)) ] || return 1
+  script fixwell-backup || return 1
+  # The newest of today and of the six newest old days; what the weekly and monthly
+  # rules keep is among them.
+  count=$(snapshot_ids | wc -l | tr -d ' ')
+  [ "$count" = 7 ] || return 1
+  dry=$(restic forget --dry-run --json --host fixwell --tag nightly \
+    --keep-daily 7 --keep-weekly 4 --keep-monthly 3) || return 1
+  grep -q '"keep":\[{' <<<"$dry" && ! grep -q '"remove":\[{' <<<"$dry"
+}
+
+failed_dump_is_a_failure() {
+  local before
+  [ "$BACKED_UP" = 1 ] || return 1
+  before=$(snapshot_ids | wc -l | tr -d ' ') || return 1
+  ! FIXWELL_TEST_DUMP_FAIL=1 script fixwell-backup || return 1
+  grep -q 'dump failure requested' "$TMP/last" || return 1
+  grep -q 'other-project-dumped' "$TMP/last" || return 1
+  [ "$(log_string result)" = failed ] || return 1
+  grep -q '"failed_projects":\["demo"\]' <<<"$(last_log)" || return 1
+  # The rest is still backed up, and no earlier snapshot is given up for it.
+  [ "$(snapshot_ids | wc -l | tr -d ' ')" = $((before + 1)) ]
+}
+
+empty_volume_is_a_failure() {
+  local status=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  docker volume create --label fixwell.backup=true \
+    --label "com.docker.compose.project=$PROJECT" "$EMPTY" >/dev/null || return 1
+  script fixwell-backup || status=$?
+  docker volume rm "$EMPTY" >/dev/null || return 1
+  [ "$status" != 0 ] && grep -q "volume $EMPTY holds no data" "$TMP/last" &&
+    [ "$(log_string result)" = failed ]
+}
+
+nothing_is_a_failure() {
+  [ "$BACKED_UP" = 1 ] || return 1
+  docker volume rm "$DUMP" >"$TMP/last" 2>&1 && ! volume_exists "$DUMP" || return 1
+  ! FIXWELL_ROOT=$TMP/no-projects script fixwell-backup || return 1
+  grep -q 'nothing to back up' "$TMP/last" &&
+    [ "$(log_string result)" = failed ] && [ "$(log_number volumes)" = 0 ]
+}
+
+no_secret_in_output() {
+  [ "$BACKED_UP" = 1 ] && [ -s "$TMP/output" ] && [ -s "$LOG" ] || return 1
+  ! grep -qF -e "$PASSWORD" -e "$S3_KEY" -e "$PG_PASSWORD" "$TMP/output" "$LOG"
+}
+
+check "seeded" seeded
+check "backup succeeds" backup_succeeds
+check "repository is encrypted" repository_encrypted
+check "wrong password is refused" wrong_password_refused
+check "restore refuses an existing volume" existing_volume_refused
+check "restore of a volume that was never backed up fails" unknown_volume_refused
+check "disaster: database and dump volumes are gone" disaster
+check "restore succeeds" restore_succeeds
+check "data is identical" data_identical
+check "second backup is incremental" second_backup_incremental
+check "retention is applied" retention_applied
+check "failed dump is not a success" failed_dump_is_a_failure
+check "empty volume is not a success" empty_volume_is_a_failure
+check "nothing to back up is a failure" nothing_is_a_failure
+check "no secret in output" no_secret_in_output
+
+exit "$FAILED"

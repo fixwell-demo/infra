@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Asks every project for a dump, then uploads the labelled volumes to the restic
+# repository. Exits 0 only if every dump and every step succeeded.
+#
+#   FIXWELL_BACKUP_ENV            settings file (/opt/fixwell/backups/.env)
+#   FIXWELL_ROOT                  directory holding the projects (/opt/fixwell)
+#   FIXWELL_BACKUP_LOG            run log (/var/lib/fixwell/backup-runs.jsonl)
+#   FIXWELL_BACKUP_VOLUME_FILTER  extra `docker volume ls` filter (none)
+#   FIXWELL_BACKUP_DOCKER_ARGS    replaces the restic container's `--network bridge`
+set -euo pipefail
+
+# shellcheck source=backups/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+
+ROOT=${FIXWELL_ROOT:-/opt/fixwell}
+LOG=${FIXWELL_BACKUP_LOG:-/var/lib/fixwell/backup-runs.jsonl}
+
+result=failed
+snapshot=""
+volumes=0
+files=0
+bytes_added=0
+failed_projects=""
+problems=0
+
+# Runs on every exit, so that a run that stopped half way is on record too.
+finish() {
+  local code=$?
+  mkdir -p "$(dirname "$LOG")" &&
+    printf '{"time":"%s","result":"%s","snapshot":"%s","volumes":%d,"files":%d,"bytes_added":%d,"duration_seconds":%d,"failed_projects":[%s]}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$result" "$snapshot" "$volumes" "$files" \
+      "$bytes_added" "$SECONDS" "$failed_projects" >>"$LOG" || code=1
+  exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+problem() {
+  echo "$1" >&2
+  problems=1
+}
+
+dump_failed() {
+  local name=${1//[^A-Za-z0-9_.-]/_}
+  failed_projects="$failed_projects${failed_projects:+,}\"$name\""
+  problem "dump failed: $name"
+}
+
+# A number or hexadecimal id from restic's JSON summary.
+field() {
+  sed -n "s/.*\"$1\":\"\{0,1\}\([0-9a-f]*\).*/\1/p" <<<"$summary"
+}
+
+load_settings
+RESTIC_IMAGE=$(restic_image)
+
+for file in "$ROOT"/*/compose.yml; do
+  [ -f "$file" ] || continue
+  project=${file%/compose.yml}
+  project=${project##*/}
+  # Every profile: a dump service is usually kept out of `up` by one.
+  if ! services=$(docker compose -f "$file" --profile '*' config --services); then
+    dump_failed "$project"
+    continue
+  fi
+  grep -qx backup <<<"$services" || continue
+  echo "dumping $project"
+  docker compose -f "$file" run --rm -T backup </dev/null || dump_failed "$project"
+done
+
+names=$(docker volume ls -q --filter label=fixwell.backup=true \
+  ${FIXWELL_BACKUP_VOLUME_FILTER:+--filter "$FIXWELL_BACKUP_VOLUME_FILTER"} | sort)
+mounts=()
+for name in $names; do
+  mounts+=(-v "$name:/data/$name:ro")
+  volumes=$((volumes + 1))
+done
+if [ "$volumes" = 0 ]; then
+  echo "nothing to back up: no volume is labelled fixwell.backup=true" >&2
+  exit 1
+fi
+
+# DAC_READ_SEARCH lets root, with every other capability dropped, read files that
+# belong to other users (database dumps, uploads) without being able to write them.
+READ_ALL=(--cap-add DAC_READ_SEARCH)
+
+# A dump that wrote nothing and still exited 0 leaves its volume without data.
+# shellcheck disable=SC2016
+empty=$(docker run --rm --network none --read-only --cap-drop ALL "${READ_ALL[@]}" \
+  --security-opt no-new-privileges "${mounts[@]}" --entrypoint sh "$RESTIC_IMAGE" -c '
+    for dir in /data/*; do
+      found=$(find "$dir" -type f -size +0) || exit 1
+      [ -n "$found" ] || echo "${dir##*/}"
+    done')
+for name in $empty; do
+  problem "volume $name holds no data"
+done
+
+# 10 is restic's "there is no repository". A wrong password or an unreachable
+# store must not lead to an init.
+status=0
+message=$(restic_run -- cat config 2>&1 >/dev/null) || status=$?
+if [ "$status" = 10 ]; then
+  restic_run -- init
+elif [ "$status" != 0 ]; then
+  echo "$message" >&2
+  exit 1
+fi
+# Removes only stale locks, such as the one a killed run leaves behind.
+restic_run -- unlock
+
+status=0
+output=$(restic_run "${READ_ALL[@]}" "${mounts[@]}" -- \
+  backup --json --quiet --host fixwell --tag nightly /data) || status=$?
+summary=$(grep '"message_type":"summary"' <<<"$output") || summary=""
+snapshot=$(field snapshot_id)
+snapshot=${snapshot:0:8}
+files=$(field total_files_processed)
+bytes_added=$(field data_added_packed)
+[ "$status" = 0 ] || problem "restic backup exited with status $status"
+[ -n "$snapshot" ] || exit 1
+echo "snapshot $snapshot: $volumes volume(s), $files file(s), $bytes_added bytes added"
+
+# Retention keeps one snapshot a day, the newest: after a partial run that would
+# throw away a good snapshot from earlier the same day.
+if [ "$problems" = 0 ]; then
+  restic_run -- forget --host fixwell --tag nightly \
+    --keep-daily 7 --keep-weekly 4 --keep-monthly 3 --prune
+else
+  echo "keeping every snapshot: this run was not complete" >&2
+fi
+restic_run -- check
+
+[ "$problems" = 0 ] || exit 1
+result=ok
