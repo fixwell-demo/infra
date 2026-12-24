@@ -1,0 +1,175 @@
+---
+# First, so that nothing about SSH changes unless somebody can still log in afterwards.
+- name: Require at least one public key for the admin user
+  ansible.builtin.assert:
+    that:
+      - base_admin_authorized_keys | length > 0
+      - base_admin_authorized_keys | reject('match', '^(ssh-|ecdsa-|sk-)\S+ +\S+') | list | length == 0
+    fail_msg: >-
+      base_admin_authorized_keys must list at least one SSH public key: root and
+      password logins are disabled by this role, so without a key nobody could log in.
+    quiet: true
+
+# sshd will allow base_admin_user only, so any other login would be shut out.
+- name: Require that Ansible connects as the admin user or root
+  ansible.builtin.assert:
+    that: ansible_user is not defined or ansible_user in [base_admin_user, 'root']
+    fail_msg: >-
+      Ansible connects as {{ ansible_user | default('') }}, but SSH will be limited to
+      {{ base_admin_user }}. Set fixwell_admin_user (on the host line of the inventory)
+      to the account you connect as, or connect with ansible_user={{ base_admin_user }}.
+    quiet: true
+
+- name: Install the base packages
+  ansible.builtin.apt:
+    name:
+      - fail2ban
+      - nftables
+      - openssh-server
+      - python3-systemd
+      - sudo
+      - tzdata
+      - ufw
+      - unattended-upgrades
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Set the timezone to UTC
+  community.general.timezone:
+    name: Etc/UTC
+
+- name: Create the admin user with a locked password
+  ansible.builtin.user:
+    name: "{{ base_admin_user }}"
+    shell: /bin/bash
+    password_lock: true
+
+- name: Authorize the admin keys and no others
+  ansible.posix.authorized_key:
+    user: "{{ base_admin_user }}"
+    key: "{{ base_admin_authorized_keys | join('\n') }}"
+    exclusive: true
+
+- name: Allow the admin user to use sudo without a password
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/90-fixwell-admin
+    content: "{{ base_admin_user }} ALL=(ALL:ALL) NOPASSWD: ALL\n"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+
+# With socket activation sshd may never have started, and `sshd -t` needs this directory.
+- name: Ensure the sshd privilege separation directory exists
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  changed_when: false
+
+# sshd keeps the first value it reads, so the file name must sort before all others.
+- name: Harden sshd
+  ansible.builtin.template:
+    src: sshd-hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/00-fixwell-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Restart sshd
+
+- name: Set the default firewall policies
+  community.general.ufw:
+    default: "{{ item.policy }}"
+    direction: "{{ item.direction }}"
+  loop:
+    - {direction: incoming, policy: deny}
+    - {direction: outgoing, policy: allow}
+
+- name: Rate limit SSH in the firewall
+  community.general.ufw:
+    rule: limit
+    port: "22"
+    proto: tcp
+
+- name: Allow the public TCP ports
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop: "{{ base_ufw_allowed_tcp }}"
+
+- name: Enable the firewall
+  community.general.ufw:
+    state: enabled
+
+- name: Configure the fail2ban sshd jail
+  ansible.builtin.template:
+    src: fail2ban-jail.local.j2
+    dest: /etc/fail2ban/jail.d/fixwell.local
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart fail2ban
+
+- name: Enable fail2ban
+  ansible.builtin.systemd_service:
+    name: fail2ban
+    enabled: true
+    state: started
+
+- name: Enable the daily unattended upgrades
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+    owner: root
+    group: root
+    mode: "0644"
+
+# The origins stay at the Ubuntu default, which is the security pockets.
+- name: Reboot after upgrades that require it
+  ansible.builtin.template:
+    src: unattended-upgrades.j2
+    dest: /etc/apt/apt.conf.d/52fixwell-unattended-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Enable the unattended-upgrades service
+  ansible.builtin.systemd_service:
+    name: unattended-upgrades
+    enabled: true
+    state: started
+
+- name: Apply the kernel network and pointer settings
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/60-fixwell.conf
+    sysctl_set: true
+    reload: true
+  loop: "{{ base_sysctl_settings | dict2items }}"
+  when: base_sysctl_enabled | bool
+
+# The interfaces that exist already took their values before the file was written.
+# Usually one interface carries both default routes.
+- name: Apply the per-interface settings to the default interfaces now
+  ansible.posix.sysctl:
+    name: "{{ item.0.key | replace('.default.', '.' ~ item.1 ~ '.') }}"
+    value: "{{ item.0.value }}"
+    sysctl_file: /etc/sysctl.d/60-fixwell.conf
+    sysctl_set: true
+    reload: true
+  loop: >-
+    {{ base_sysctl_settings | dict2items | selectattr('key', 'search', '[.]conf[.]default[.]')
+       | product([ansible_facts['default_ipv4'], ansible_facts['default_ipv6']]
+                 | selectattr('interface', 'defined') | map(attribute='interface') | unique) }}
+  when: base_sysctl_enabled | bool
+
+- name: Apply the SSH and fail2ban changes now
+  ansible.builtin.meta: flush_handlers

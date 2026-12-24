@@ -1,0 +1,26 @@
+---
+- name: Create a throwaway SSH key pair for the test
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Generate the key pair in the scenario's temporary directory
+      community.crypto.openssh_keypair:
+        path: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/admin_key"
+        type: ed25519
+        comment: molecule-test
+        mode: "0600"
+
+- name: Wait for the target to boot
+  hosts: fixwell
+  gather_facts: false
+  tasks:
+    # "degraded" (rc 1) is normal for systemd in a container.
+    - name: Wait until systemd has finished starting # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl is-system-running --wait
+      register: prepare_boot
+      changed_when: false
+      failed_when: prepare_boot.stdout not in ['running', 'degraded']
+      retries: 10
+      delay: 2
+      until: prepare_boot.stdout in ['running', 'degraded']

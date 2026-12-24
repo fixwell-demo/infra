@@ -1,0 +1,10 @@
+---
+- name: Leave a dynamic configuration file that the repository does not have
+  hosts: fixwell
+  gather_facts: false
+  tasks:
+    - name: Write a stale file next to the deployed ones
+      ansible.builtin.copy:
+        dest: /opt/fixwell/traefik/dynamic/stale.yml
+        content: "{}\n"
+        mode: "0644"

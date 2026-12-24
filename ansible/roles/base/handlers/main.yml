@@ -1,0 +1,14 @@
+---
+# Ubuntu 24.04 starts sshd from ssh.socket. The reload regenerates the socket from
+# the sshd configuration; restarting the service makes a running sshd read it.
+# Open sessions are not interrupted.
+- name: Restart sshd
+  ansible.builtin.systemd_service:
+    name: ssh.service
+    state: restarted
+    daemon_reload: true
+
+- name: Restart fail2ban
+  ansible.builtin.systemd_service:
+    name: fail2ban
+    state: restarted

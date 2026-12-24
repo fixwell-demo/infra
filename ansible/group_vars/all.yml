@@ -1,0 +1,4 @@
+---
+# Non-secret values shared by the roles.
+fixwell_admin_user: deploy
+fixwell_root: /opt/fixwell

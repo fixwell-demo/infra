@@ -1,0 +1,13 @@
+# Managed by Ansible.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+PubkeyAuthentication yes
+AllowUsers {{ base_admin_user }}
+MaxAuthTries 3
+X11Forwarding no
+AllowAgentForwarding no
+# Local forwarding stays on: the Traefik dashboard is reached through an SSH tunnel.
+AllowTcpForwarding local
+ClientAliveInterval 300
+ClientAliveCountMax 2

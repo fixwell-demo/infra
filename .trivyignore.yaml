@@ -1,0 +1,5 @@
+misconfigurations:
+  - id: DS-0002
+    paths:
+      - ansible/molecule/default/Dockerfile.j2
+    statement: Molecule test target that runs systemd as PID 1; never published or deployed.
