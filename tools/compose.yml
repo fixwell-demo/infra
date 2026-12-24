@@ -16,6 +16,16 @@ services:
     image: hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
     working_dir: /workspace/terraform
     # Tokens reach Terraform without appearing on a command line. CI has no .env.
+    # The wider token, when set, replaces the DNS-only one inside this container.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        if [ -n "$${CLOUDFLARE_TERRAFORM_TOKEN:-}" ]; then
+          export CLOUDFLARE_API_TOKEN="$$CLOUDFLARE_TERRAFORM_TOKEN"
+        fi
+        exec terraform "$$@"
+      - terraform
     env_file:
       - path: ../.env
         required: false

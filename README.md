@@ -37,11 +37,19 @@ The full scope:
 `showcase.yml` lists each feature with its live address, how to try it, and where
 its source and tests are.
 
+## Cloudflare
+
+Managed in `terraform/`:
+
+- DNS: a proxied A record for the apex and each host.
+- TLS: Full (strict) to the origin, TLS 1.2 or later, TLS 1.3, HTTP redirected and rewritten to HTTPS.
+- WAF: block secret and dump paths, `/xmlrpc.php` and scanner user agents; rate limit the WordPress login paths per address.
+
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `terraform/` | Server, firewall and DNS records, with tests |
+| `terraform/` | Server, firewall, DNS records, Cloudflare TLS settings and WAF rules, with tests |
 | `ansible/` | Playbook, roles (base, docker, traefik, deploy, backups), Molecule test and example inventory |
 | `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
 | `docs/` | [How a project is deployed onto the server](docs/deploying-a-project.md) |

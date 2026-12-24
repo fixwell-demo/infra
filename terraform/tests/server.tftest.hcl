@@ -26,7 +26,7 @@ mock_provider "cloudflare" {
   }
 
   mock_data "cloudflare_zone" {
-    defaults = { id = "mock-zone" }
+    defaults = { id = "00000000000000000000000000000000" }
   }
 }
 

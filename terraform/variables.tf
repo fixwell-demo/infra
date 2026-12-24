@@ -119,3 +119,16 @@ variable "http_allowed_cidrs" {
     error_message = "http_allowed_cidrs must be null or a non-empty list of CIDR ranges written as network addresses."
   }
 }
+
+variable "blocked_user_agents" {
+  description = "Lowercase fragments of scanner user agents. A request whose user agent contains one is blocked."
+  type        = list(string)
+  default     = ["sqlmap", "nikto", "nuclei", "masscan", "zgrab", "nmap scripting engine", "wpscan", "dirbuster", "gobuster"]
+  nullable    = false
+
+  validation {
+    # Short or empty fragments would block ordinary visitors.
+    condition     = length(var.blocked_user_agents) > 0 && alltrue([for agent in var.blocked_user_agents : can(regex("^[a-z0-9 ._/-]{4,}$", agent))])
+    error_message = "blocked_user_agents must be a non-empty list of lowercase fragments of at least 4 characters (letters, digits, space, . _ / -)."
+  }
+}
