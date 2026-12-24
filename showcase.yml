@@ -31,8 +31,8 @@ entries:
     status: planned
     url:
     try:
-    source: terraform/dns.tf
-    tests: terraform/tests/dns.tftest.hcl
+    source: terraform/
+    tests: terraform/tests/zone.tftest.hcl
     runs:
   - skill: traefik-tls
     title: Traefik reverse proxy with automatic TLS and security headers

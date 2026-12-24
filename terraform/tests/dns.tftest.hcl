@@ -26,7 +26,7 @@ mock_provider "cloudflare" {
   }
 
   mock_data "cloudflare_zone" {
-    defaults = { id = "mock-zone" }
+    defaults = { id = "00000000000000000000000000000000" }
   }
 }
 
@@ -58,7 +58,7 @@ run "one_proxied_a_record_per_host" {
   }
 
   assert {
-    condition     = alltrue([for r in cloudflare_dns_record.host : r.content == "203.0.113.10" && r.zone_id == "mock-zone"])
+    condition     = alltrue([for r in cloudflare_dns_record.host : r.content == "203.0.113.10" && r.zone_id == "00000000000000000000000000000000"])
     error_message = "Every record must point at the server, in the zone found by name."
   }
 

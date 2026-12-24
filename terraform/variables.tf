@@ -119,3 +119,57 @@ variable "http_allowed_cidrs" {
     error_message = "http_allowed_cidrs must be null or a non-empty list of CIDR ranges written as network addresses."
   }
 }
+
+variable "blocked_user_agents" {
+  description = "Lowercase fragments of scanner user agents. A request whose user agent contains one is blocked."
+  type        = list(string)
+  default     = ["sqlmap", "nikto", "nuclei", "masscan", "zgrab", "nmap scripting engine", "wpscan", "dirbuster", "gobuster"]
+  nullable    = false
+
+  validation {
+    # Short or empty fragments would block ordinary visitors.
+    condition     = length(var.blocked_user_agents) > 0 && alltrue([for agent in var.blocked_user_agents : can(regex("^[a-z0-9 ._/-]{4,}$", agent))])
+    error_message = "blocked_user_agents must be a non-empty list of lowercase fragments of at least 4 characters (letters, digits, space, . _ / -)."
+  }
+
+  validation {
+    # A fragment found in the user agent of a browser, of a command line client or
+    # of a service that calls the sites would block real traffic.
+    condition = alltrue([
+      for agent in var.blocked_user_agents : alltrue([
+        for client in [
+          "mozilla/5.0 (windows nt 10.0; win64; x64) applewebkit/537.36 (khtml, like gecko) chrome/130.0.0.0 safari/537.36 edg/130.0.0.0",
+          "mozilla/5.0 (macintosh; intel mac os x 10_15_7) applewebkit/605.1.15 (khtml, like gecko) version/18.0 safari/605.1.15",
+          "mozilla/5.0 (x11; linux x86_64; rv:130.0) gecko/20100101 firefox/130.0",
+          "mozilla/5.0 (iphone; cpu iphone os 18_0 like mac os x) applewebkit/605.1.15 (khtml, like gecko) version/18.0 mobile/15e148 safari/604.1",
+          "mozilla/5.0 (linux; android 14; pixel 8) applewebkit/537.36 (khtml, like gecko) chrome/130.0.0.0 mobile safari/537.36",
+          "mozilla/5.0 (x11; linux x86_64) applewebkit/537.36 (khtml, like gecko) headlesschrome/130.0.0.0 safari/537.36",
+          "mozilla/5.0 (compatible; googlebot/2.1; +http://www.google.com/bot.html)",
+          "curl/8.7.1",
+          "wget/1.21.4",
+          "python-requests/2.32.3",
+          "node-fetch/1.0 (+https://github.com/bitinn/node-fetch)",
+          "undici",
+          "axios/1.7.7",
+          "go-http-client/2.0",
+          "okhttp/4.12.0",
+          "stripe/1.0 (+https://stripe.com/docs/webhooks)",
+          "github-hookshot/0000000",
+        ] : !strcontains(client, agent)
+      ])
+    ])
+    error_message = "blocked_user_agents holds a fragment that also occurs in the user agent of a browser or a common client; it would block real visitors."
+  }
+}
+
+variable "cloudflare_ssl_mode" {
+  description = "How Cloudflare connects to the server: strict checks the server's certificate, full only uses it. Use full only while the server still presents a self-signed certificate."
+  type        = string
+  default     = "strict"
+  nullable    = false
+
+  validation {
+    condition     = contains(["full", "strict"], var.cloudflare_ssl_mode)
+    error_message = "cloudflare_ssl_mode must be full or strict: the unencrypted modes are not allowed."
+  }
+}
