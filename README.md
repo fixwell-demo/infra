@@ -45,6 +45,11 @@ Managed in `terraform/`:
 - TLS: Full (strict) to the origin, TLS 1.2 or later, TLS 1.3, HTTP redirected and rewritten to HTTPS.
 - WAF: block secret and dump paths, `/xmlrpc.php` and scanner user agents; rate limit the WordPress login paths per address.
 
+Apply the strict TLS mode only once the server presents a publicly trusted
+certificate; with a self-signed one, set `cloudflare_ssl_mode` to `full`. Planning
+and applying need `CLOUDFLARE_TERRAFORM_TOKEN`. If the zone already has custom or
+rate limiting rules made in the dashboard, import their rulesets first.
+
 ## Layout
 
 | Path | Contents |

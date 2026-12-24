@@ -44,9 +44,10 @@ resource "cloudflare_ruleset" "firewall_custom" {
     {
       ref         = "block_xmlrpc"
       description = "Block the WordPress XML-RPC endpoint"
-      expression  = "lower(http.request.uri.path) eq \"/xmlrpc.php\""
-      action      = "block"
-      enabled     = true
+      # starts_with: PHP also answers /xmlrpc.php/anything.
+      expression = "starts_with(lower(http.request.uri.path), \"/xmlrpc.php\")"
+      action     = "block"
+      enabled    = true
     },
     {
       ref         = "block_scanners"
@@ -71,9 +72,10 @@ resource "cloudflare_ruleset" "rate_limit" {
     {
       ref         = "limit_wordpress_logins"
       description = "Limit repeated requests to the WordPress login endpoints"
-      expression  = "http.request.uri.path in {\"/wp-login.php\" \"/xmlrpc.php\"}"
-      action      = "block"
-      enabled     = true
+      # contains: PHP also answers /wp-login.php/anything.
+      expression = "http.request.uri.path contains \"/wp-login.php\" or http.request.uri.path contains \"/xmlrpc.php\""
+      action     = "block"
+      enabled    = true
       ratelimit = {
         characteristics     = ["cf.colo.id", "ip.src"]
         period              = 10

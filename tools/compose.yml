@@ -23,6 +23,15 @@ services:
       - |
         if [ -n "$${CLOUDFLARE_TERRAFORM_TOKEN:-}" ]; then
           export CLOUDFLARE_API_TOKEN="$$CLOUDFLARE_TERRAFORM_TOKEN"
+        else
+          # A plan only reads and would pass with the DNS-only token; the apply
+          # would then stop half way at the zone settings and the rules.
+          case "$${1:-}" in
+            plan | apply | destroy | import | refresh)
+              echo "CLOUDFLARE_TERRAFORM_TOKEN is not set: terraform $$1 needs the token that may edit zone settings and WAF rules." >&2
+              exit 1
+              ;;
+          esac
         fi
         exec terraform "$$@"
       - terraform

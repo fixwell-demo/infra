@@ -1,11 +1,13 @@
 # Zone settings. Each one already exists on the zone, so creating the resource
 # changes its value (no import), and removing it here leaves the value in place.
 
-# Full (strict): the origin certificate is checked, not only used.
+# Full (strict): the origin certificate is checked, not only used. Apply this only
+# once the server presents a publicly trusted certificate (Traefik in acme mode):
+# with a self-signed one every host answers 526. Until then, set the mode to full.
 resource "cloudflare_zone_setting" "ssl" {
   zone_id    = data.cloudflare_zone.this.id
   setting_id = "ssl"
-  value      = "strict"
+  value      = var.cloudflare_ssl_mode
 }
 
 resource "cloudflare_zone_setting" "min_tls_version" {

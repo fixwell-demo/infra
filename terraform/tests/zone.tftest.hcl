@@ -194,7 +194,7 @@ run "rate_limit_covers_the_login_endpoints" {
 
   assert {
     condition = (
-      cloudflare_ruleset.rate_limit.rules[0].expression == "http.request.uri.path in {\"/wp-login.php\" \"/xmlrpc.php\"}" &&
+      cloudflare_ruleset.rate_limit.rules[0].expression == "http.request.uri.path contains \"/wp-login.php\" or http.request.uri.path contains \"/xmlrpc.php\"" &&
       cloudflare_ruleset.rate_limit.rules[0].action == "block" &&
       length(trimspace(cloudflare_ruleset.rate_limit.rules[0].description)) > 0
     )
@@ -216,7 +216,7 @@ run "rate_limit_covers_the_login_endpoints" {
   }
 }
 
-run "rejects_a_user_agent_that_would_match_visitors" {
+run "rejects_a_short_user_agent_fragment" {
   command = plan
 
   variables {
@@ -224,4 +224,58 @@ run "rejects_a_user_agent_that_would_match_visitors" {
   }
 
   expect_failures = [var.blocked_user_agents]
+}
+
+run "rejects_a_user_agent_that_would_match_visitors" {
+  command = plan
+
+  variables {
+    blocked_user_agents = ["sqlmap", "mozilla"]
+  }
+
+  expect_failures = [var.blocked_user_agents]
+}
+
+run "rejects_a_user_agent_that_would_match_the_sites_own_clients" {
+  command = plan
+
+  variables {
+    blocked_user_agents = ["curl"]
+  }
+
+  expect_failures = [var.blocked_user_agents]
+}
+
+run "xmlrpc_is_blocked_with_any_suffix" {
+  command = plan
+
+  assert {
+    condition = one([
+      for r in cloudflare_ruleset.firewall_custom.rules : r.expression if r.ref == "block_xmlrpc"
+    ]) == "starts_with(lower(http.request.uri.path), \"/xmlrpc.php\")"
+    error_message = "The XML-RPC rule must match the path and anything after it."
+  }
+}
+
+run "unencrypted_modes_are_refused" {
+  command = plan
+
+  variables {
+    cloudflare_ssl_mode = "flexible"
+  }
+
+  expect_failures = [var.cloudflare_ssl_mode]
+}
+
+run "full_mode_can_be_chosen_for_a_self_signed_origin" {
+  command = plan
+
+  variables {
+    cloudflare_ssl_mode = "full"
+  }
+
+  assert {
+    condition     = cloudflare_zone_setting.ssl.value == "full"
+    error_message = "The chosen mode must be used."
+  }
 }
