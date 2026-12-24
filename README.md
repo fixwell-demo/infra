@@ -38,7 +38,7 @@ its source and tests are.
 
 | Path | Contents |
 |---|---|
-| `terraform/` | Provider configuration and version lock |
+| `terraform/` | Server, firewall and DNS records, with tests (not applied yet) |
 | `ansible/` | Playbook and example inventory |
 | `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
 | `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
@@ -53,9 +53,9 @@ You need Docker (with Compose), make, git and Python 3.12. Then:
 make check
 ```
 
-It checks Terraform formatting, validates and lints the Terraform code, lints the
-Ansible code, scans for insecure configuration and committed secrets, and audits
-the Python dependencies. It needs no credentials. `make` on its own lists the
+It checks Terraform formatting, validates, tests (with mocked providers) and lints
+the Terraform code, lints the Ansible code, scans for insecure configuration and
+committed secrets, and audits the Python dependencies. It needs no credentials. `make` on its own lists the
 single targets.
 
 ```sh
@@ -65,6 +65,15 @@ make test
 starts the Traefik stack on local ports with a sample service behind it and checks
 the redirect to HTTPS, the no-index and security headers, the rate limit, and that
 the dashboard and the Docker socket are not exposed. It removes the stack afterwards.
+
+## Provisioning
+
+These need real tokens in `.env` and `terraform/backend.hcl` (copied from
+`terraform/backend.example.hcl`):
+
+- `make tf-init` connects Terraform to the remote state.
+- `make tf-plan` saves a plan; `make tf-apply` applies that saved plan and nothing else.
+- `make inventory` writes the Ansible inventory from the Terraform outputs.
 
 ## Configuration
 

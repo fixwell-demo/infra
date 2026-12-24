@@ -21,6 +21,9 @@ secrets/
 *.tfstate.*
 *.tfvars
 !example.tfvars
+backend.hcl
+*_override.tf
+*.tfplan
 crash.log
 
 # Ansible

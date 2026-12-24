@@ -6,8 +6,8 @@ entries:
     status: planned
     url:
     try:
-    source:
-    tests:
+    source: terraform/
+    tests: terraform/tests/
     runs:
   - skill: ansible-hardening
     title: Server hardening and Docker with Ansible
@@ -22,8 +22,8 @@ entries:
     status: planned
     url:
     try:
-    source:
-    tests:
+    source: terraform/dns.tf
+    tests: terraform/tests/dns.tftest.hcl
     runs:
   - skill: traefik-tls
     title: Traefik reverse proxy with automatic TLS and security headers
