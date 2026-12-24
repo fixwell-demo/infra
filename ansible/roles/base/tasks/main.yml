@@ -10,6 +10,16 @@
       password logins are disabled by this role, so without a key nobody could log in.
     quiet: true
 
+# sshd will allow base_admin_user only, so any other login would be shut out.
+- name: Require that Ansible connects as the admin user or root
+  ansible.builtin.assert:
+    that: ansible_user is not defined or ansible_user in [base_admin_user, 'root']
+    fail_msg: >-
+      Ansible connects as {{ ansible_user | default('') }}, but SSH will be limited to
+      {{ base_admin_user }}. Set fixwell_admin_user (on the host line of the inventory)
+      to the account you connect as, or connect with ansible_user={{ base_admin_user }}.
+    quiet: true
+
 - name: Install the base packages
   ansible.builtin.apt:
     name:
@@ -144,6 +154,21 @@
     sysctl_set: true
     reload: true
   loop: "{{ base_sysctl_settings | dict2items }}"
+  when: base_sysctl_enabled | bool
+
+# The interfaces that exist already took their values before the file was written.
+# Usually one interface carries both default routes.
+- name: Apply the per-interface settings to the default interfaces now
+  ansible.posix.sysctl:
+    name: "{{ item.0.key | replace('.default.', '.' ~ item.1 ~ '.') }}"
+    value: "{{ item.0.value }}"
+    sysctl_file: /etc/sysctl.d/60-fixwell.conf
+    sysctl_set: true
+    reload: true
+  loop: >-
+    {{ base_sysctl_settings | dict2items | selectattr('key', 'search', '[.]conf[.]default[.]')
+       | product([ansible_facts['default_ipv4'], ansible_facts['default_ipv6']]
+                 | selectattr('interface', 'defined') | map(attribute='interface') | unique) }}
   when: base_sysctl_enabled | bool
 
 - name: Apply the SSH and fail2ban changes now

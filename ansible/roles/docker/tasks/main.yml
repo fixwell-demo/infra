@@ -18,14 +18,9 @@
     components: [stable]
     architectures: "{{ docker_architectures[ansible_facts['architecture']] }}"
     signed_by: "{{ docker_repository_url }}/gpg"
-  register: docker_repository
 
-# A new repository is invisible until the package lists are fetched again.
-- name: Refresh the package lists after adding the repository # noqa: no-handler
-  ansible.builtin.apt:
-    update_cache: true
-  when: docker_repository is changed
-
+# The lists are fetched on every run: a run that stopped after adding the repository
+# leaves it unchanged the next time, with lists that do not know its packages.
 - name: Install Docker Engine and its plugins
   ansible.builtin.apt:
     name:
@@ -35,6 +30,7 @@
       - docker-ce-cli
       - docker-compose-plugin
     state: present
+    update_cache: true
 
 - name: Configure the Docker daemon
   ansible.builtin.copy:

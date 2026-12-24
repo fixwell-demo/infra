@@ -59,7 +59,8 @@ inventory: ## Write the Ansible inventory from the Terraform outputs
 	ip="$$($(TOOL) terraform output -raw server_ipv4)" \
 		&& user="$$($(TOOL) terraform output -raw admin_user)" \
 		&& [ -n "$$ip" ] && [ -n "$$user" ] \
-		&& printf '[fixwell]\nfixwell-server ansible_host=%s ansible_user=%s\n' "$$ip" "$$user" \
+		&& printf '[fixwell]\nfixwell-server ansible_host=%s ansible_user=%s fixwell_admin_user=%s\n' \
+			"$$ip" "$$user" "$$user" \
 			> ansible/inventory/hosts.ini
 
 tflint: ## Lint Terraform

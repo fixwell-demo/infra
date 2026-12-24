@@ -45,6 +45,9 @@ scenario:
     - prepare
     - converge
     - idempotence
+    # Leaves something behind for the roles to clean up, then applies them again.
+    - side_effect
+    - converge
     - verify
     - destroy
 verifier:

@@ -43,7 +43,6 @@
     owner: root
     group: root
     mode: "0644"
-  register: traefik_static_config
 
 - name: Copy the dynamic configuration
   ansible.builtin.copy:
@@ -74,6 +73,29 @@
         mode: "0644"
         directory_mode: "0755"
 
+# Traefik loads every file in these directories, so one that left the repository must go.
+- name: List the deployed dynamic configuration
+  ansible.builtin.find:
+    paths: "{{ traefik_dir }}/{{ item }}"
+    file_type: any
+    hidden: true
+    recurse: true
+  loop: "{{ ['dynamic'] + (['dynamic-prod'] if traefik_tls_mode == 'acme' else []) }}"
+  register: traefik_deployed
+
+- name: Remove dynamic configuration that is not in the repository
+  ansible.builtin.file:
+    path: "{{ item.1.path }}"
+    state: absent
+  loop: "{{ traefik_deployed.results | subelements('files') }}"
+  loop_control:
+    label: "{{ item.1.path }}"
+  vars:
+    traefik_expected: >-
+      {{ query('community.general.filetree', traefik_source_dir ~ '/' ~ item.0.item ~ '/')
+         | map(attribute='path') | list }}
+  when: (item.1.path | relpath(traefik_dir ~ '/' ~ item.0.item)) not in traefik_expected
+
 - name: Find the group of the Docker socket
   ansible.builtin.stat:
     path: /var/run/docker.sock
@@ -86,20 +108,50 @@
     owner: root
     group: root
     mode: "0600"
-  register: traefik_env_file
   no_log: true
   diff: false
 
-# A changed traefik.yml is a new file that a running container does not see.
+# traefik.yml is mounted as a single file: a running container keeps the copy it started
+# with. The marker records that copy, so a run that failed before `up` is caught up later.
+- name: Read the checksum of the installed static configuration
+  ansible.builtin.stat:
+    path: "{{ traefik_dir }}/traefik.yml"
+    checksum_algorithm: sha1
+  register: traefik_static_file
+
+- name: Look for the checksum the running container was started with
+  ansible.builtin.stat:
+    path: "{{ traefik_dir }}/.static-config.sha1"
+    checksum_algorithm: sha1
+  register: traefik_marker
+
+- name: Read the checksum the running container was started with
+  ansible.builtin.slurp:
+    src: "{{ traefik_dir }}/.static-config.sha1"
+  register: traefik_marker_content
+  when: traefik_marker.stat.exists
+
 # acme-init runs once and exits, so every `up` starts it again; that alone is no change.
 - name: Start the Traefik stack and wait until it is healthy
   community.docker.docker_compose_v2:
     project_src: "{{ traefik_dir }}"
     project_name: traefik
     files: "{{ ['compose.yml'] + (['compose.prod.yml'] if traefik_tls_mode == 'acme' else []) }}"
-    recreate: "{{ 'always' if traefik_static_config is changed else 'auto' }}"
+    recreate: >-
+      {{ 'auto' if traefik_marker.stat.exists
+         and (traefik_marker_content.content | b64decode | trim) == traefik_static_file.stat.checksum
+         else 'always' }}
     state: present
     wait: true
     wait_timeout: "{{ traefik_wait_timeout }}"
   register: traefik_stack
   changed_when: traefik_stack.actions | rejectattr('id', 'search', '^traefik-acme-init-') | list | length > 0
+
+# Only reached once the containers are healthy.
+- name: Record the static configuration the container runs with
+  ansible.builtin.copy:
+    dest: "{{ traefik_dir }}/.static-config.sha1"
+    content: "{{ traefik_static_file.stat.checksum }}\n"
+    owner: root
+    group: root
+    mode: "0600"

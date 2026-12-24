@@ -215,3 +215,34 @@
           # binding itself is what shows where it is reachable.
           - verify_container['NetworkSettings']['Ports']['8080/tcp'] | map(attribute='HostIp') | list == ['127.0.0.1']
           - verify_sockets.stdout is not search('(0\.0\.0\.0|\*|\[::\]):8080\s')
+
+    - name: 11. List the deployed dynamic configuration
+      ansible.builtin.find:
+        paths: /opt/fixwell/traefik/dynamic
+        file_type: any
+        hidden: true
+        recurse: true
+      register: verify_dynamic
+
+    - name: 11. The dynamic directory holds exactly the files of the repository
+      vars:
+        verify_expected: "{{ query('community.general.filetree', playbook_dir + '/../../../traefik/dynamic/') }}"
+      ansible.builtin.assert:
+        that: >-
+          verify_dynamic.files | map(attribute='path') | map('basename') | sort
+          == verify_expected | map(attribute='path') | sort
+
+    - name: 12. Read the checksum of the static configuration
+      ansible.builtin.stat:
+        path: /opt/fixwell/traefik/traefik.yml
+        checksum_algorithm: sha1
+      register: verify_static
+
+    - name: 12. Read the marker of the running static configuration
+      ansible.builtin.slurp:
+        src: /opt/fixwell/traefik/.static-config.sha1
+      register: verify_marker
+
+    - name: 12. The marker matches the installed static configuration
+      ansible.builtin.assert:
+        that: (verify_marker.content | b64decode | trim) == verify_static.stat.checksum
