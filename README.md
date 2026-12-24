@@ -41,6 +41,7 @@ its source and tests are.
 | `terraform/` | Server, firewall and DNS records, with tests (not applied yet) |
 | `ansible/` | Playbook, roles (base, docker, traefik), Molecule test and example inventory |
 | `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
+| `backups/` | Nightly backup and restore scripts with a restore test, not installed yet ([details](backups/README.md)) |
 | `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
 | `Makefile` | Entry point for every check, used locally and in CI |
 | `.github/` | CI workflow and Dependabot settings |
@@ -65,6 +66,9 @@ make test
 starts the Traefik stack on local ports with a sample service behind it and checks
 the redirect to HTTPS, the no-index and security headers, the rate limit, and that
 the dashboard and the Docker socket are not exposed. It removes the stack afterwards.
+
+`make test` also runs `make test-backup`, which backs up a seeded PostgreSQL database
+to a local S3 server, destroys it, restores it and compares the rows.
 
 `make test` also runs `make test-ansible`, which applies the Ansible roles to a
 throwaway Ubuntu 24.04 container (privileged, with systemd and its own Docker),
