@@ -6,7 +6,7 @@ x-hardening: &hardening
   mem_limit: 512m
 
 services:
-  web:
+  demo:
     <<: *hardening
     image: ghcr.io/fixwell-demo/demo:${IMAGE_TAG:?}
     env_file: .env

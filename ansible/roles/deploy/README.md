@@ -16,7 +16,8 @@ in [docs/deploying-a-project.md](../../../docs/deploying-a-project.md).
 | Project directory with an empty `.env` | `/opt/fixwell/<name>/` |
 | Nightly reset | `fixwell-reset.timer` |
 
-Projects are listed in `deploy_projects` (see `defaults/main.yml`). Removing one
+Projects are listed in `deploy_projects` in `group_vars/all.yml` (the fields are
+described in `defaults/main.yml`). Removing one
 takes away its key; its directory, containers and volumes stay.
 
 ## Trust model
@@ -34,6 +35,14 @@ of their choice. The script is there to stop that from becoming more:
 
 What it does not limit: which image runs, how much disk, memory and CPU it uses,
 and what it reaches over the network, including other containers on `edge`.
+
+## Interrupted deploys
+
+`compose.yml` and `.image-tag` change only after the images were pulled and
+checked. From then until the health checks pass, the file `.deploying` in the
+project directory marks the `.previous` files as the good version. The next deploy
+and the nightly reset restore them first; `fixwell-deploy --recover <project>`
+does the same by hand.
 
 ## Test
 

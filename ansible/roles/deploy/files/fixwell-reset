@@ -14,27 +14,38 @@ failed=0
 install -d -o root -g root -m 0755 "$run_dir"
 shopt -s nullglob
 
+# Runs in a subshell whose status is tested, which turns `set -e` off: every step
+# is checked here. The lock, shared with fixwell-deploy, ends with the subshell.
+reset_project() {
+	local tag='' services
+	exec 9>"$run_dir/$project.lock" || return 1
+	flock -w 600 9 || return 1
+	# An interrupted deploy that is not undone yet: nothing of it may run.
+	[ ! -e "$dir/.deploying" ] || return 1
+	# Undoing a first deploy removes the file.
+	[ -f "$file" ] || return 0
+	if [ -f "$dir/.image-tag" ]; then tag=$(<"$dir/.image-tag") || return 1; fi
+	compose() {
+		env -i "PATH=$PATH" HOME=/root "IMAGE_TAG=$tag" \
+			docker compose -p "$project" --project-directory "$dir" -f "$file" "$@" </dev/null
+	}
+	services=$(compose --profile '*' config --services) || return 1
+	if grep -qx reset <<<"$services"; then
+		echo "$project: resetting"
+		compose run --rm -T reset || return 1
+	fi
+}
+
 for file in /opt/fixwell/*/compose.yml; do
 	dir=${file%/compose.yml}
 	project=${dir##*/}
 	if [ "$project" = traefik ]; then continue; fi
 
-	# The subshell releases the lock, shared with fixwell-deploy, when it ends.
-	if ! (
-		exec 9>"$run_dir/$project.lock"
-		flock -w 600 9
-		tag=''
-		if [ -f "$dir/.image-tag" ]; then tag=$(<"$dir/.image-tag"); fi
-		compose() {
-			env -i "PATH=$PATH" HOME=/root "IMAGE_TAG=$tag" \
-				docker compose -p "$project" --project-directory "$dir" -f "$file" "$@" </dev/null
-		}
-		services=$(compose --profile '*' config --services)
-		if grep -qx reset <<<"$services"; then
-			echo "$project: resetting"
-			compose run --rm -T reset
-		fi
-	); then
+	if [ -e "$dir/.deploying" ] && ! /usr/local/bin/fixwell-deploy --recover "$project"; then
+		echo "$project: an interrupted deploy could not be undone" >&2
+		failed=1
+	fi
+	if ! (reset_project); then
 		echo "$project: reset failed" >&2
 		failed=1
 	fi

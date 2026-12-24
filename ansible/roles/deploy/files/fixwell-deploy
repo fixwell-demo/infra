@@ -5,11 +5,17 @@
 #
 #   fixwell-deploy <project> <commit-sha>                 deploy
 #   fixwell-deploy --check [<project> [<host>...]]        only apply the policy
+#   fixwell-deploy --recover <project>                    undo an interrupted deploy
 #
 # This is a security boundary: the arguments and standard input come from whoever
 # holds a project's deploy key. The policy is an allow list and is applied to the
 # model that `docker compose config` produces. That model, not the file that was
 # received, is what gets installed.
+#
+# compose.yml and .image-tag only ever change to a model whose images were pulled
+# and checked. While the new version is not yet known to be healthy, the marker
+# .deploying says that the .previous files hold the good one: a run that was
+# killed leaves it behind, and the next deploy or reset restores from them.
 set -euo pipefail
 
 export LC_ALL=C
@@ -179,8 +185,8 @@ def service($name; $nets; $vols; $hosts):
   (if ($name | IN("traefik", "socket-proxy", "acme-init")) then "the name is reserved for the proxy" else empty end),
   # On the shared network a name answers DNS for every project: a "db" there
   # would receive other projects database connections.
-  (if on_edge($nets) and ($name != "web") and ($name | own | not)
-   then "a service on edge must be named web or start with the project name" else empty end),
+  (if on_edge($nets) and ($name | own | not)
+   then "a service on edge must be named after the project, or <project>-..." else empty end),
   # With raw sockets a container can answer ARP for its neighbours and take their traffic.
   (if on_edge($nets) and ([(.cap_drop // [])[] | select(IN("ALL", "NET_RAW", "CAP_NET_RAW"))] | length) == 0
    then "a service on edge must drop NET_RAW (cap_drop: [ALL])" else empty end),
@@ -257,7 +263,7 @@ require_compose() {
 		die 70 "Docker Compose 5 or later is needed, this is $version"
 }
 
-# Writes the model to be installed to $work/model.json, or refuses.
+# Writes the model to be installed to $work/install.json, or refuses.
 validate() {
 	local violations
 	cp "$work/input" "$sandbox/compose.yml"
@@ -316,10 +322,16 @@ make_workspace() {
 	sandbox=$(cd "$sandbox" && pwd -P)
 }
 
-compose() {
+compose_with() {
+	local file=$1
+	shift
 	env -i "PATH=$PATH" HOME=/root "IMAGE_TAG=$tag" \
 		docker compose -p "$project" --project-directory "$project_dir" \
-		-f "$project_dir/compose.yml" "$@" </dev/null
+		-f "$file" "$@" </dev/null
+}
+
+compose() {
+	compose_with "$project_dir/compose.yml" "$@"
 }
 
 # Output of pull and up can quote values too: journal only.
@@ -362,61 +374,90 @@ pin_images() {
 }
 
 install_file() {
-	install -o root -g root -m 0640 "$1" "$2.new"
-	mv -f "$2.new" "$2"
+	install -o root -g root -m 0640 "$1" "$2.new" && mv -f "$2.new" "$2"
 }
 
-rollback() {
-	installed=0
-	if [ -f "$project_dir/compose.yml.previous" ]; then
-		say "failed: restoring the previous version"
-		install_file "$project_dir/compose.yml.previous" "$project_dir/compose.yml"
-		install_file "$project_dir/.image-tag.previous" "$project_dir/.image-tag"
-		tag=$(<"$project_dir/.image-tag")
+# Puts the last good version back, or removes a first version that never was one.
+# Returns 1 when that version does not run, or the files could not be restored and
+# the marker therefore stays. Callers test the status, which turns `set -e` off in
+# here: every step that matters is checked.
+restore() {
+	local tag status=0
+	if [ -f "$project_dir/compose.yml.previous" ] && [ -f "$project_dir/.image-tag.previous" ]; then
+		say "restoring the previous version"
+		install_file "$project_dir/compose.yml.previous" "$project_dir/compose.yml" &&
+			install_file "$project_dir/.image-tag.previous" "$project_dir/.image-tag" &&
+			tag=$(<"$project_dir/.image-tag") || return 1
 		if quietly compose up -d --wait --wait-timeout 180 --remove-orphans --no-build; then
 			say "the previous version is running"
 		else
 			say "the previous version did not come back up either: see the journal of the server"
+			status=1
 		fi
 	else
-		say "failed: removing the first version"
-		quietly compose --profile '*' down --remove-orphans || true
-		rm -f "$project_dir/compose.yml" "$project_dir/.image-tag"
+		say "removing the first version"
+		tag=$none
+		if [ -f "$project_dir/compose.yml" ]; then
+			quietly compose --profile '*' down --remove-orphans || status=1
+		fi
+		rm -f "$project_dir/compose.yml" "$project_dir/.image-tag" || return 1
 	fi
+	rm -f "$marker" || return 1
+	return "$status"
+}
+
+recover() {
+	[ -e "$marker" ] || return 0
+	say "an earlier deploy was interrupted"
+	restore
 }
 
 on_exit() {
 	local status=$?
 	set +e
 	if [ "$installed" = 1 ]; then
-		rollback
+		say "failed"
+		restore
 		status=1
 	fi
 	rm -rf "${work:?}" "${sandbox:?}"
 	exit "$status"
 }
 
+lock() {
+	install -d -o root -g root -m 0755 "$run_dir"
+	exec 9>"$run_dir/$project.lock"
+	flock -w 300 9 || die 75 "another deploy of this project is still running"
+}
+
 deploy() {
+	# Nothing in the project directory changes until the images are accepted.
+	say "pulling images"
+	quietly compose_with "$work/install.json" --profile '*' pull ||
+		die 1 "pull failed (details in the journal of the server)"
+	pin_images || die 1 "the images were not accepted"
+
 	rm -f "$project_dir/compose.yml.previous" "$project_dir/.image-tag.previous"
 	if [ -f "$project_dir/compose.yml" ] && [ -f "$project_dir/.image-tag" ]; then
 		install_file "$project_dir/compose.yml" "$project_dir/compose.yml.previous"
 		install_file "$project_dir/.image-tag" "$project_dir/.image-tag.previous"
 	fi
-
-	installed=1
 	printf '%s\n' "$tag" >"$work/tag"
-	install_file "$work/install.json" "$project_dir/compose.yml"
-	install_file "$work/tag" "$project_dir/.image-tag"
-	say "installed the Compose file"
 
-	say "pulling images"
-	quietly compose --profile '*' pull || die 1 "pull failed (details in the journal of the server)"
-	pin_images || die 1 "the images were not accepted"
+	# Each step reaches the disk before the next, or a power cut could undo the order.
+	sync
+	installed=1
+	: >"$marker"
+	sync
 	install_file "$work/pinned.json" "$project_dir/compose.yml"
+	install_file "$work/tag" "$project_dir/.image-tag"
+	sync
+	say "installed the Compose file"
 
 	say "starting, then waiting for the health checks"
 	quietly compose up -d --wait --wait-timeout 180 --remove-orphans --no-build ||
 		die 1 "the new version did not become healthy (details in the journal of the server)"
+	rm -f "$marker"
 	installed=0
 	say "deployed $tag"
 }
@@ -424,7 +465,9 @@ deploy() {
 sandbox=''
 hosts=''
 project_dir=''
-tag=0000000000000000000000000000000000000000
+marker=''
+readonly none=0000000000000000000000000000000000000000
+tag=$none
 
 if [ "${1:-}" = --check ]; then
 	mode=check
@@ -437,6 +480,18 @@ if [ "${1:-}" = --check ]; then
 	else
 		hosts=$project.localhost
 	fi
+elif [ "${1:-}" = --recover ]; then
+	[ "$#" -eq 2 ] || usage
+	project=$2
+	valid_project "$project" || usage
+	[ "$project" != traefik ] && [ -d "$root_dir/$project" ] || die 64 "unknown project"
+	require_compose
+	project_dir=$root_dir/$project
+	marker=$project_dir/.deploying
+	trap '' HUP INT PIPE TERM
+	lock
+	recover || exit 1
+	exit 0
 else
 	[ "$#" -eq 2 ] || usage
 	valid_project "$1" || usage
@@ -461,11 +516,15 @@ if [ "$mode" = check ]; then
 fi
 
 project_dir=$root_dir/$project
+marker=$project_dir/.deploying
 # From here on a lost connection must not interrupt the work.
 trap '' HUP INT PIPE TERM
 
-exec 9>"$run_dir/$project.lock"
-flock -w 300 9 || die 75 "another deploy of this project is still running"
+lock
+# A new previous version must never be taken from an interrupted deploy. One that
+# was restored but does not run can still be replaced by this deploy.
+recover || true
+[ ! -e "$marker" ] || die 70 "an interrupted deploy could not be undone (see the journal of the server)"
 
 [ -f "$project_dir/.env" ] || die 70 "the project has no .env file"
 cp "$project_dir/.env" "$sandbox/.env"

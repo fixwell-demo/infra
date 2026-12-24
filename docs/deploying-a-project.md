@@ -20,9 +20,13 @@ in the project's own repository and one CI job.
 
 ### 1. `deploy/compose.yml`
 
+The minimal working example, deployed as the project `whoami`, is
+[`examples/whoami/deploy/compose.yml`](../examples/whoami/deploy/compose.yml). A
+fuller one, with a database:
+
 ```yaml
 services:
-  web:
+  <project>:
     image: ghcr.io/fixwell-demo/<project>:${IMAGE_TAG:?}
     restart: unless-stopped
     env_file: .env
@@ -64,8 +68,9 @@ volumes:
 Rules:
 
 - **Only the service that answers HTTP joins `edge`.** Databases, queues and workers
-  stay on the project's own network. A service on `edge` is named `web` or starts
-  with the project name; the name `db` there would answer for other projects too.
+  stay on the project's own network. A service on `edge` is named exactly after the
+  project, or `<project>-...`: names there are shared, so a `web` or `db` would
+  answer for other projects too.
   It drops `NET_RAW` (`cap_drop: [ALL]` does), so that it cannot take over its
   neighbours' traffic.
 - **No `ports:`.** A published port is reachable from the internet past the host
@@ -135,15 +140,22 @@ command as a single argument, and nothing else. That script
 1. accepts that argument only if it is a 40-character lowercase commit SHA;
 2. reads the new `compose.yml` from standard input (at most 64 KiB), resolves it
    with `docker compose config` and applies the policy below to the result;
-3. installs that result, not your file, in `/opt/fixwell/<project>/`: one JSON
+3. takes that result, not your file, as what will be installed in
+   `/opt/fixwell/<project>/`: one JSON
    document (valid Compose) with anchors and profiles resolved and `${...}`
    values filled in, including any taken from `.env`, and every image pinned to
    the digest that was pulled;
-4. runs `docker compose pull` and `docker compose up -d --wait` with `IMAGE_TAG`
-   set to the SHA;
+4. runs `docker compose pull` with `IMAGE_TAG` set to the SHA and checks the
+   images, and only then replaces `compose.yml` and `.image-tag` and runs
+   `docker compose up -d --wait`;
 5. on failure puts the previous `compose.yml` and tag back, starts that version
    again and exits non-zero, so the job goes red. A failed first deploy is removed.
    Named volumes are kept, and nothing undoes what the new version did to them.
+
+A deploy that is cut off part-way, by a reboot for instance, never leaves an
+unchecked file in place. If it stopped after installing the new version but before
+that version was healthy, the next deploy or the nightly reset first puts the
+previous one back.
 
 Deploys of one project run one at a time; a second one waits up to five minutes.
 The job log shows each step and why a file was refused. The output of Docker
@@ -205,6 +217,7 @@ service restores the project's data to its fixtures and exits 0. Give it `profil
 | `flows.fixwelldemo.com` | automation |
 | `ai.fixwelldemo.com` | ai-desk |
 | `chain.fixwelldemo.com` | escrow-contracts |
+| `whoami.fixwelldemo.com` | whoami, the example in this repository |
 
 Every record is proxied by Cloudflare and the server accepts ports 80 and 443 from
 Cloudflare only. WebSocket connections work through the proxy.

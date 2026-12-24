@@ -1,5 +1,5 @@
 services:
-  web:
+  demo:
     image: "{{ app_image | default(verify_whoami) }}"
     command: ["--name={{ app_version | default('v1') }}", "--port=8000"]
     user: "65532:65532"
@@ -28,7 +28,7 @@ services:
   reset:
     image: "{{ verify_shell_image }}"
     profiles: [reset]
-    entrypoint: ["sh", "-c", "printf reset-ran > /data/marker"]
+    entrypoint: ["sh", "-c", "printf {{ app_reset_value | default('reset-ran') }} > /data/marker"]
     network_mode: none
     volumes:
       - marker:/data

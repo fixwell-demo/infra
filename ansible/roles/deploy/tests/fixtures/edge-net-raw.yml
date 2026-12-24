@@ -1,5 +1,5 @@
 services:
-  web:
+  demo:
     image: traefik/whoami:v1.12.0
     networks: [edge]
 networks:

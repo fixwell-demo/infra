@@ -15,6 +15,22 @@
     verify_sha1: "{{ '1' * 40 }}"
     verify_secret: s3cret-value-of-the-project
   tasks:
+    - name: 16. List the registered projects and keys
+      ansible.builtin.command: ls /etc/fixwell-deploy/projects
+      register: verify_registered
+      changed_when: false
+
+    - name: 16. Read the authorized deploy keys
+      ansible.builtin.command: grep -c ^restrict, /var/lib/fixwell-ci/.ssh/authorized_keys
+      register: verify_keys
+      changed_when: false
+
+    - name: 16. Only the project of the test is registered, not those of the server
+      ansible.builtin.assert:
+        that:
+          - verify_registered.stdout_lines == ['demo']
+          - verify_keys.stdout == '1'
+
     - name: 16. Copy the key of the project
       ansible.builtin.copy:
         src: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/project_key"
@@ -146,7 +162,7 @@
       delay: 2
 
     - name: 19. Read the health of the deployed container
-      ansible.builtin.command: docker inspect demo-web-1 --format '{% raw %}{{ .State.Health.Status }} {{ .Id }}{% endraw %}'
+      ansible.builtin.command: docker inspect demo-demo-1 --format '{% raw %}{{ .State.Health.Status }} {{ .Id }}{% endraw %}'
       register: verify_running
       changed_when: false
 
@@ -217,7 +233,7 @@
           - "'Name: v1' in verify_rolled_back.content"
 
     - name: 21. Read the running container
-      ansible.builtin.command: docker inspect demo-web-1 --format '{% raw %}{{ .Id }}{% endraw %}'
+      ansible.builtin.command: docker inspect demo-demo-1 --format '{% raw %}{{ .Id }}{% endraw %}'
       register: verify_before_refusal
       changed_when: false
 
@@ -227,7 +243,7 @@
         stdin: "{{ item.compose }}"
       loop:
         - name: privileged
-          reason: "service web: privileged is not allowed"
+          reason: "service demo: privileged is not allowed"
           compose: "{{ lookup('ansible.builtin.template', 'deploy-compose.yml.j2', template_vars={'app_privileged': true}) }}"
         # Files of the server and of other projects cannot be read while parsing.
         - name: include of another project
@@ -250,7 +266,7 @@
     - name: 21. Read the running container and files after the refusals
       ansible.builtin.shell: |
         set -e
-        docker inspect demo-web-1 --format '{% raw %}{{ .Id }}{% endraw %}'
+        docker inspect demo-demo-1 --format '{% raw %}{{ .Id }}{% endraw %}'
         sha256sum /opt/fixwell/demo/compose.yml /opt/fixwell/demo/.image-tag
       register: verify_after_refusal
       changed_when: false
@@ -284,7 +300,7 @@
       changed_when: true
 
     - name: 21. Read the image of the installed file
-      ansible.builtin.command: jq -r .services.web.image /opt/fixwell/demo/compose.yml
+      ansible.builtin.command: jq -r .services.demo.image /opt/fixwell/demo/compose.yml
       register: verify_pinned
       changed_when: false
 
@@ -314,7 +330,7 @@
       failed_when: false
 
     - name: 21. Read the image of the running container
-      ansible.builtin.command: docker inspect demo-web-1 --format '{% raw %}{{ .Config.Image }}{% endraw %}'
+      ansible.builtin.command: docker inspect demo-demo-1 --format '{% raw %}{{ .Config.Image }}{% endraw %}'
       register: verify_image
       changed_when: false
 
@@ -327,7 +343,6 @@
         that:
           - verify_labelled.rc == 1
           - "'an image carries Traefik labels of its own' in verify_labelled.stdout"
-          - "'the previous version is running' in verify_labelled.stdout"
           - verify_image.stdout == verify_pinned.stdout
 
     - name: 22. Read the state of the reset timer # noqa: command-instead-of-module
@@ -366,6 +381,229 @@
     - name: 22. The reset service ran
       ansible.builtin.assert:
         that: verify_reset_marker.stdout == 'reset-ran'
+
+    # Stands in for a reboot or a kill: the wrapper is found before the real docker
+    # on the PATH of the scripts and, once armed, kills every process of the deploy.
+    # For `up` it first starts the new version without waiting, so that the kill
+    # falls where the health wait would be.
+    - name: 24. Wrap docker so that a deploy can be killed
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/docker
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          point=$(cat /root/kill-at 2>/dev/null)
+          if [ -n "$point" ] && [[ " $* " == *" $point "* ]]; then
+            rm -f /root/kill-at
+            if [ "$point" = up ]; then
+              args=()
+              while [ "$#" -gt 0 ]; do
+                case $1 in
+                  --wait) ;;
+                  --wait-timeout) shift ;;
+                  *) args+=("$1") ;;
+                esac
+                shift
+              done
+              /usr/bin/docker "${args[@]}"
+            fi
+            pkill -9 -f '/usr/local/bin/fixwell-deploy'
+            exit 1
+          fi
+          exec /usr/bin/docker "$@"
+
+    - name: 24. Read the good version
+      ansible.builtin.command: sha256sum /opt/fixwell/demo/compose.yml /opt/fixwell/demo/.image-tag
+      register: verify_good
+      changed_when: false
+
+    - name: 24. Arm the kill during the pull
+      ansible.builtin.copy: {dest: /root/kill-at, content: "pull\n", mode: "0600"}
+
+    - name: 24. A deploy that is killed during the pull
+      ansible.builtin.command:
+        argv: "{{ verify_ssh + [verify_target, '7' * 40] }}"
+        stdin: >-
+          {{ lookup('ansible.builtin.template', 'deploy-compose.yml.j2',
+                    template_vars={'app_version': 'v7', 'app_reset': true, 'app_reset_value': 'unverified'}) }}
+      register: verify_killed_pull
+      changed_when: false
+      failed_when: false
+
+    - name: 24. Read the installed files after the kill
+      ansible.builtin.command: sha256sum /opt/fixwell/demo/compose.yml /opt/fixwell/demo/.image-tag
+      register: verify_after_pull_kill
+      changed_when: false
+
+    - name: 24. The good version is still the installed one
+      ansible.builtin.assert:
+        that:
+          - verify_killed_pull.rc != 0
+          - "'deployed' not in verify_killed_pull.stdout"
+          - verify_after_pull_kill.stdout == verify_good.stdout
+
+    - name: 24. Arm the kill during the health wait
+      ansible.builtin.copy: {dest: /root/kill-at, content: "up\n", mode: "0600"}
+
+    - name: 24. A deploy that is killed during the health wait
+      ansible.builtin.command:
+        argv: "{{ verify_ssh + [verify_target, '8' * 40] }}"
+        stdin: >-
+          {{ lookup('ansible.builtin.template', 'deploy-compose.yml.j2',
+                    template_vars={'app_version': 'v8', 'app_reset': true, 'app_reset_value': 'unverified'}) }}
+      register: verify_killed_up
+      changed_when: false
+      failed_when: false
+
+    - name: 24. Read what the kill left
+      ansible.builtin.shell: |
+        set -eo pipefail
+        cat /opt/fixwell/demo/.image-tag
+        ls /opt/fixwell/demo/.deploying
+        docker inspect demo-demo-1 --format '{% raw %}{{ json .Config.Cmd }}{% endraw %}'
+      args:
+        executable: /bin/bash
+      register: verify_left_behind
+      changed_when: false
+
+    - name: 24. The new version is installed and marked as unfinished
+      ansible.builtin.assert:
+        that:
+          - verify_killed_up.rc != 0
+          - verify_left_behind.stdout_lines[0] == '8' * 40
+          - verify_left_behind.stdout_lines[1] == '/opt/fixwell/demo/.deploying'
+          - "'--name=v8' in verify_left_behind.stdout_lines[2]"
+
+    - name: 24. Empty the marker of the reset service
+      ansible.builtin.copy:
+        dest: /var/lib/docker/volumes/demo_marker/_data/marker
+        content: ""
+        mode: "0644"
+
+    - name: 24. Run the nightly reset after the kill
+      ansible.builtin.command: systemctl start fixwell-reset.service # noqa: command-instead-of-module
+      changed_when: true
+
+    - name: 24. Read the state after the reset
+      ansible.builtin.shell: |
+        set -eo pipefail
+        sha256sum /opt/fixwell/demo/compose.yml /opt/fixwell/demo/.image-tag
+        test ! -e /opt/fixwell/demo/.deploying
+        docker inspect demo-demo-1 --format '{% raw %}{{ json .Config.Cmd }}{% endraw %}'
+        cat /var/lib/docker/volumes/demo_marker/_data/marker
+      args:
+        executable: /bin/bash
+      register: verify_recovered
+      changed_when: false
+
+    - name: 24. The reset restored the good version and ran only that one
+      ansible.builtin.assert:
+        that:
+          - verify_recovered.stdout_lines[:2] == verify_good.stdout_lines
+          - "'--name=v8' not in verify_recovered.stdout_lines[2]"
+          - verify_recovered.stdout_lines[3] == 'reset-ran'
+
+    - name: 24. Arm the kill during the health wait again
+      ansible.builtin.copy: {dest: /root/kill-at, content: "up\n", mode: "0600"}
+
+    - name: 24. Kill another deploy during the health wait
+      ansible.builtin.command:
+        argv: "{{ verify_ssh + [verify_target, '9' * 40] }}"
+        stdin: "{{ lookup('ansible.builtin.template', 'deploy-compose.yml.j2', template_vars={'app_version': 'v9'}) }}"
+      changed_when: false
+      failed_when: false
+
+    # Refused, so that only the recovery of this run can have changed anything.
+    - name: 24. The next deploy run
+      ansible.builtin.command:
+        argv: "{{ verify_ssh + [verify_target, 'a' * 40] }}"
+        stdin: "{{ lookup('ansible.builtin.template', 'deploy-compose.yml.j2', template_vars={'app_privileged': true}) }}"
+      register: verify_next
+      changed_when: false
+      failed_when: false
+
+    - name: 24. Read the state after the next run
+      ansible.builtin.shell: |
+        set -eo pipefail
+        sha256sum /opt/fixwell/demo/compose.yml /opt/fixwell/demo/.image-tag
+        test ! -e /opt/fixwell/demo/.deploying
+      args:
+        executable: /bin/bash
+      register: verify_next_state
+      changed_when: false
+
+    - name: 24. It restored the good version first
+      ansible.builtin.assert:
+        that:
+          - verify_next.rc == 65
+          - "'an earlier deploy was interrupted' in verify_next.stdout"
+          - "'the previous version is running' in verify_next.stdout"
+          - verify_next_state.stdout_lines == verify_good.stdout_lines
+
+    - name: 24. Remove the docker wrapper
+      ansible.builtin.file:
+        path: /usr/local/sbin/docker
+        state: absent
+
+    # Each broken project sorts before `demo`: its failure must not stop the rest.
+    - name: 25. A project whose lock cannot be taken
+      ansible.builtin.shell: |
+        set -e
+        mkdir -p /opt/fixwell/aaa-locked /run/fixwell-deploy/aaa-locked.lock
+        printf 'services:\n  app:\n    image: x\n' > /opt/fixwell/aaa-locked/compose.yml
+        : > /var/lib/docker/volumes/demo_marker/_data/marker
+      changed_when: true
+
+    - name: 25. Run the reset with it
+      ansible.builtin.command: systemctl start fixwell-reset.service # noqa: command-instead-of-module
+      register: verify_locked
+      changed_when: false
+      failed_when: false
+
+    - name: 25. Read what the other project wrote
+      ansible.builtin.command: cat /var/lib/docker/volumes/demo_marker/_data/marker
+      register: verify_locked_marker
+      changed_when: false
+
+    - name: 25. The reset fails and still runs the other project
+      ansible.builtin.assert:
+        that:
+          - verify_locked.rc != 0
+          - verify_locked_marker.stdout == 'reset-ran'
+
+    - name: 26. A project whose services cannot be listed
+      ansible.builtin.shell: |
+        set -e
+        rm -r /opt/fixwell/aaa-locked /run/fixwell-deploy/aaa-locked.lock
+        systemctl reset-failed fixwell-reset.service
+        mkdir -p /opt/fixwell/aaa-unreadable
+        echo 'services: [' > /opt/fixwell/aaa-unreadable/compose.yml
+        : > /var/lib/docker/volumes/demo_marker/_data/marker
+      changed_when: true
+
+    - name: 26. Run the reset with it
+      ansible.builtin.command: systemctl start fixwell-reset.service # noqa: command-instead-of-module
+      register: verify_unlisted
+      changed_when: false
+      failed_when: false
+
+    - name: 26. Read what the other project wrote again
+      ansible.builtin.command: cat /var/lib/docker/volumes/demo_marker/_data/marker
+      register: verify_unlisted_marker
+      changed_when: false
+
+    - name: 26. The reset fails and still runs the other project
+      ansible.builtin.assert:
+        that:
+          - verify_unlisted.rc != 0
+          - verify_unlisted_marker.stdout == 'reset-ran'
+
+    - name: 26. Remove the broken project
+      ansible.builtin.shell: |
+        set -e
+        rm -r /opt/fixwell/aaa-unreadable
+        systemctl reset-failed fixwell-reset.service
+      changed_when: true
 
     - name: 22. Remove the key of the project
       ansible.builtin.file:

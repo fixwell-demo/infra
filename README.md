@@ -43,6 +43,7 @@ its source and tests are.
 | `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
 | `docs/` | [How a project is deployed onto the server](docs/deploying-a-project.md) |
 | `backups/` | Nightly backup and restore scripts with a restore test, not installed yet ([details](backups/README.md)) |
+| `examples/whoami/` | The smallest project that can be deployed, registered as `whoami` |
 | `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
 | `Makefile` | Entry point for every check, used locally and in CI |
 | `.github/` | CI workflow and Dependabot settings |

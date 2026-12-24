@@ -23,9 +23,11 @@ report() {
 	fi
 }
 
+# accepts <name> <file> [<project> <host>]
 accepts() {
 	local name=$1 file=$2 output
-	output=$(bash "$deploy" --check <"$file" 2>&1)
+	shift 2
+	output=$(bash "$deploy" --check "$@" <"$file" 2>&1)
 	report $? "$name" "$output"
 }
 
@@ -44,6 +46,7 @@ rejects() {
 }
 
 accepts "accepts a web service with a database" fixtures/accept.yml
+accepts "accepts the example project" ../../../../examples/whoami/deploy/compose.yml whoami whoami.fixwelldemo.com
 
 rejects privileged "service web: privileged is not allowed"
 rejects network-host "service web: network_mode host is not allowed"
@@ -85,9 +88,10 @@ rejects build 'service web: the key "build" is not allowed'
 rejects post-start 'service web: the key "post_start" is not allowed'
 rejects config-file 'top-level "configs" is not allowed'
 rejects api-socket 'service web: the key "use_api_socket" is not allowed'
-rejects edge-name "service db: a service on edge must be named web"
-rejects edge-net-raw "service web: a service on edge must drop NET_RAW"
-rejects edge-alias "service web: network options (aliases, addresses) are not allowed"
+rejects edge-name "service db: a service on edge must be named after the project"
+rejects edge-web "service web: a service on edge must be named after the project"
+rejects edge-net-raw "service demo: a service on edge must drop NET_RAW"
+rejects edge-alias "service demo: network options (aliases, addresses) are not allowed"
 rejects label-foreign-host 'traefik.http.routers.demo.rule" is not allowed'
 rejects label-dashboard 'traefik.http.routers.demo.service" is not allowed'
 rejects label-tcp 'traefik.tcp.routers.demo.rule" is not allowed'
