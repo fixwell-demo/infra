@@ -1,0 +1,64 @@
+http:
+  middlewares:
+    noindex:
+      headers:
+        customResponseHeaders:
+          X-Robots-Tag: "noindex, nofollow, noarchive"
+
+    security-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        contentTypeNosniff: true
+        referrerPolicy: strict-origin-when-cross-origin
+        customFrameOptionsValue: SAMEORIGIN
+        # Only features no app uses: payment and microphone stay available.
+        permissionsPolicy: "geolocation=(), camera=(), usb=()"
+        customResponseHeaders:
+          # An empty value removes the header.
+          Server: ""
+          X-Powered-By: ""
+
+    # Per client IP. Cloudflare always appends the address that connected to it to
+    # X-Forwarded-For, so the last entry is the visitor and nothing earlier in the
+    # header (which the visitor controls) is used. Connections that do not come
+    # through Cloudflare have X-Forwarded-For dropped at the entry point, so they
+    # cannot pick their own key: they share one bucket.
+    rate-limit:
+      rateLimit:
+        average: 50
+        period: 1s
+        burst: 100
+        sourceCriterion:
+          ipStrategy:
+            depth: 1
+
+    # Opt-in, for apps that send no Content-Security-Policy of their own. Not global:
+    # this middleware replaces the header the app sends.
+    csp-baseline:
+      headers:
+        contentSecurityPolicy: "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; object-src 'none'"
+
+    nobody:
+      ipAllowList:
+        sourceRange: [255.255.255.255/32]
+        rejectStatusCode: 404
+
+  routers:
+    # Requests that match no service still pass the entry point middlewares, so the
+    # 404 carries the same headers and counts against the rate limit.
+    not-found:
+      entryPoints: [websecure]
+      rule: PathPrefix(`/`)
+      priority: 1
+      middlewares: [nobody]
+      service: noop@internal
+
+    dashboard:
+      entryPoints: [admin]
+      rule: PathPrefix(`/api`) || PathPrefix(`/dashboard`)
+      service: api@internal
+    ping:
+      entryPoints: [admin]
+      rule: Path(`/ping`)
+      service: ping@internal

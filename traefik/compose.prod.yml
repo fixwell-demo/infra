@@ -1,0 +1,18 @@
+# Server additions: wildcard certificate and the values ACME needs.
+services:
+  traefik:
+    environment:
+      # Read by the ACME client: a token with Zone Read and DNS Edit on the zone.
+      CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:?set CF_DNS_API_TOKEN to a Cloudflare DNS API token}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL to the address of the ACME account}
+    # Traefik reads no environment variables next to a configuration file, so the
+    # account address is written into a copy of the file at start.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        sed "s|email: \"\"|email: \"$$ACME_EMAIL\"|" /etc/traefik/traefik.yml > /tmp/traefik.yml
+        && exec traefik --configfile=/tmp/traefik.yml
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./dynamic-prod:/etc/traefik/dynamic/prod:ro

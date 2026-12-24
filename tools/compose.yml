@@ -26,6 +26,12 @@ services:
       HOME: /tmp
       TFLINT_PLUGIN_DIR: /workspace/.tflint.d
 
+  shellcheck:
+    <<: *tool
+    image: koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+    network_mode: none
+    working_dir: /workspace
+
   trivy:
     <<: *tool
     image: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36

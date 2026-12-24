@@ -1,0 +1,14 @@
+# Production only: one wildcard certificate for every host, issued over DNS-01.
+tls:
+  stores:
+    default:
+      defaultGeneratedCert:
+        resolver: cloudflare
+        domain:
+          main: fixwelldemo.com
+          sans:
+            - "*.fixwelldemo.com"
+  options:
+    default:
+      minVersion: VersionTLS12
+      sniStrict: true

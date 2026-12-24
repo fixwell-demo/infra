@@ -9,7 +9,7 @@ STAMP := $(VENV)/.installed
 export RUN_AS := $(shell id -u):$(shell id -g)
 TOOL := docker compose -f tools/compose.yml run --rm -T
 
-.PHONY: help venv check fmt fmt-fix validate tflint ansible-lint trivy gitleaks audit
+.PHONY: help venv check test fmt fmt-fix validate tflint ansible-lint shellcheck trivy gitleaks audit test-traefik
 
 help: ## Show this help
 	@awk -F':.*## ' '/^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -21,7 +21,9 @@ $(STAMP): requirements.txt
 	$(VENV)/bin/pip install --quiet --require-hashes -r requirements.txt
 	touch $@
 
-check: fmt validate tflint ansible-lint trivy gitleaks audit ## Run every check
+check: fmt validate tflint ansible-lint shellcheck trivy gitleaks audit ## Run every static check
+
+test: test-traefik ## Run every test that starts containers
 
 fmt: ## Check Terraform formatting
 	$(TOOL) terraform fmt -check -recursive -diff
@@ -40,6 +42,9 @@ tflint: ## Lint Terraform
 # Run from the root so .ansible-lint applies; syntax checks need the venv on PATH.
 ansible-lint: $(STAMP) ## Lint the Ansible code
 	PATH="$(CURDIR)/$(VENV)/bin:$$PATH" ANSIBLE_CONFIG=ansible/ansible.cfg ansible-lint ansible
+
+shellcheck: ## Lint the shell scripts
+	git ls-files -z --cached --others --exclude-standard '*.sh' | xargs -0 $(TOOL) shellcheck
 
 # Scanners that walk a directory get a copy of the files that are tracked or not
 # ignored, so files such as .env never reach them and a laptop sees what CI sees.
@@ -61,3 +66,6 @@ gitleaks: ## Scan the git history and the working tree for secrets
 
 audit: $(STAMP) ## Check the Python dependencies for known vulnerabilities
 	$(VENV)/bin/pip-audit -r requirements.txt
+
+test-traefik: ## Start the local Traefik stack and check headers, rate limit and exposure
+	bash traefik/tests/headers.sh
