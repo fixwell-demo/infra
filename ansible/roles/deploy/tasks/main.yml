@@ -1,0 +1,203 @@
+---
+# Project names, keys and hosts end up in authorized_keys and in the policy of the
+# deploy script, so their shape is checked before anything is written.
+- name: Require well-formed deploy projects
+  ansible.builtin.assert:
+    that:
+      - item.name is match('[a-z][a-z0-9-]{0,30}\Z')
+      - item.name not in ['traefik', 'web']
+      # One line, a key type first: options or a second line would widen what the key can do.
+      - >-
+        item.public_key | trim is match('(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh[.]com)
+        [A-Za-z0-9+/]+={0,2}( [A-Za-z0-9@._-]+)?\Z')
+      # sshd takes the first line that matches a key, so a shared key would deploy the wrong project.
+      - >-
+        deploy_projects | map(attribute='public_key') | map('split') | map(attribute=1)
+        | select('equalto', item.public_key.split()[1]) | list | length == 1
+      - item.public_key.split()[1] not in (base_admin_authorized_keys | default([]) | map('split') | map(attribute=1))
+      - item.hosts is defined
+      - item.hosts | reject('match', '[a-z0-9.-]+\Z') | list | length == 0
+    fail_msg: >-
+      Deploy project {{ item.name | default('?') }} is not valid: it needs a name (a-z, 0-9, -; not traefik or web),
+      one public key of its own without options, and a list of hosts.
+    quiet: true
+  loop: "{{ deploy_projects }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+# "ops" next to "ops-app" would let one claim router, service and host names of the other.
+- name: Require that project names and hosts do not overlap
+  vars:
+    deploy_names: "{{ deploy_projects | map(attribute='name') | list }}"
+    deploy_hosts: "{{ deploy_projects | map(attribute='hosts') | flatten }}"
+  ansible.builtin.assert:
+    that:
+      - deploy_names | unique | length == deploy_names | length
+      - deploy_names | product(deploy_names) | selectattr('0', 'ne', '') | map('join', ' ')
+        | select('match', '(\S+) \1-') | list | length == 0
+      - deploy_hosts | unique | length == deploy_hosts | length
+    fail_msg: No project name may repeat or extend another with a dash, and a host belongs to one project.
+    quiet: true
+
+# The deploy and reset scripts know the directory by this path.
+- name: Require the standard project directory
+  ansible.builtin.assert:
+    that: fixwell_root == '/opt/fixwell'
+    quiet: true
+
+- name: Install what the deploy scripts need
+  ansible.builtin.apt:
+    name:
+      - jq
+      - util-linux
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the deploy user with a locked password and no groups
+  ansible.builtin.user:
+    name: "{{ deploy_user }}"
+    system: true
+    shell: /bin/sh # a forced command needs one
+    home: /var/lib/fixwell-ci
+    create_home: false
+    password_lock: true
+    groups: []
+    append: false
+
+- name: Create the user that reads received Compose files
+  ansible.builtin.user:
+    name: fixwell-check
+    system: true
+    shell: /usr/sbin/nologin
+    home: /nonexistent
+    create_home: false
+    password_lock: true
+
+# Owned by root: the deploy user cannot change what its own keys may do.
+- name: Create the home of the deploy user
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /var/lib/fixwell-ci
+    - /var/lib/fixwell-ci/.ssh
+
+- name: Allow the deploy user to run the deploy script and nothing else
+  ansible.builtin.template:
+    src: sudoers.j2
+    dest: /etc/sudoers.d/91-fixwell-deploy
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+
+- name: Install the deploy and reset scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - fixwell-deploy
+    - fixwell-reset
+
+- name: Create the configuration directories of the deploy script
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/fixwell-deploy
+    - /etc/fixwell-deploy/projects
+
+- name: Set the size limit of a Compose file
+  ansible.builtin.copy:
+    dest: /etc/fixwell-deploy/max-compose-bytes
+    content: "{{ deploy_max_compose_bytes }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the project directories
+  ansible.builtin.file:
+    path: "{{ fixwell_root }}/{{ item.name }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+  loop: "{{ deploy_projects }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# Filled in by hand on the server; an existing file keeps its content.
+- name: Create the missing environment files
+  ansible.builtin.copy:
+    dest: "{{ fixwell_root }}/{{ item.name }}/.env"
+    content: ""
+    force: false
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ deploy_projects }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Record the hosts of each project
+  ansible.builtin.copy:
+    dest: "/etc/fixwell-deploy/projects/{{ item.name }}"
+    content: "{{ item.hosts | join('\n') }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ deploy_projects }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: List the registered projects
+  ansible.builtin.find:
+    paths: /etc/fixwell-deploy/projects
+  register: deploy_registered
+
+# The directory and data of a removed project stay; it can no longer be deployed.
+- name: Unregister the projects that left the list
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ deploy_registered.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: (item.path | basename) not in (deploy_projects | map(attribute='name'))
+
+- name: Authorize the deploy keys and no others
+  ansible.builtin.template:
+    src: authorized_keys.j2
+    dest: /var/lib/fixwell-ci/.ssh/authorized_keys
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the units of the nightly reset
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - fixwell-reset.service
+    - fixwell-reset.timer
+  register: deploy_units
+
+- name: Enable the nightly reset timer
+  ansible.builtin.systemd_service:
+    name: fixwell-reset.timer
+    enabled: true
+    state: "{{ 'restarted' if deploy_units is changed else 'started' }}" # noqa: no-handler
+    daemon_reload: "{{ deploy_units is changed }}"

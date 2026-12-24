@@ -1,0 +1,56 @@
+# A web service on edge and a database on a network of its own.
+x-hardening: &hardening
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 512m
+
+services:
+  web:
+    <<: *hardening
+    image: ghcr.io/fixwell-demo/demo:${IMAGE_TAG:?}
+    env_file: .env
+    networks: [edge, internal]
+    read_only: true
+    user: "10001:10001"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.demo.rule=Host(`demo.localhost`)
+      - traefik.http.routers.demo.entrypoints=websecure
+      - traefik.http.routers.demo.tls=true
+      - traefik.http.routers.demo.middlewares=csp-baseline@file,demo-limit
+      - traefik.http.middlewares.demo-limit.ratelimit.average=5
+      - traefik.http.services.demo.loadbalancer.server.port=3000
+
+  db:
+    <<: *hardening
+    image: postgres:17
+    env_file: .env
+    networks: [internal]
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres}"]
+
+  reset:
+    image: ghcr.io/fixwell-demo/demo:${IMAGE_TAG:?}
+    profiles: [reset]
+    command: ["reset"]
+    env_file: .env
+    networks: [internal]
+
+networks:
+  edge:
+    external: true
+  internal:
+
+volumes:
+  db:

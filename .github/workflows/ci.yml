@@ -53,6 +53,25 @@ jobs:
           persist-credentials: false
       - run: make test-traefik
 
+  deploy-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's Compose can be older than the server's, and the policy needs 5.
+      - name: Install Docker Compose
+        run: |
+          mkdir -p ~/.docker/cli-plugins
+          curl -fsSL -o ~/.docker/cli-plugins/docker-compose \
+            https://github.com/docker/compose/releases/download/v5.1.3/docker-compose-linux-x86_64
+          echo "a0298760c9772d2c06888fc8703a487c94c3c3b0134adeef830742a2fc7647b4  $HOME/.docker/cli-plugins/docker-compose" \
+            | sha256sum --check
+          chmod +x ~/.docker/cli-plugins/docker-compose
+          docker compose version
+      - run: make test-deploy-policy
+
   molecule:
     runs-on: ubuntu-latest
     timeout-minutes: 20

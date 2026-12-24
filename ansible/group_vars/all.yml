@@ -1,4 +1,10 @@
 ---
 # Non-secret values shared by the roles.
 fixwell_admin_user: deploy
+# May only deploy projects (role deploy).
+fixwell_deploy_user: fixwell-ci
+# Everyone sshd lets in.
+base_ssh_allow_users:
+  - "{{ fixwell_admin_user }}"
+  - "{{ fixwell_deploy_user }}"
 fixwell_root: /opt/fixwell

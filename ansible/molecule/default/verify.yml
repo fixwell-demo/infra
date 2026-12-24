@@ -16,8 +16,19 @@
           - "'passwordauthentication no' in verify_sshd.stdout_lines"
           - "'permitrootlogin no' in verify_sshd.stdout_lines"
           - "'kbdinteractiveauthentication no' in verify_sshd.stdout_lines"
-          - "'allowusers deploy' in verify_sshd.stdout_lines"
+          - >-
+            verify_sshd.stdout_lines | select('match', 'allowusers ') | sort | list
+            == ['allowusers deploy', 'allowusers fixwell-ci']
           - "'maxauthtries 3' in verify_sshd.stdout_lines"
+
+    - name: 1. Look for the sshd settings of the first boot
+      ansible.builtin.stat:
+        path: /etc/ssh/sshd_config.d/00-fixwell-bootstrap.conf
+      register: verify_bootstrap
+
+    - name: 1. The settings of the first boot are gone
+      ansible.builtin.assert:
+        that: not verify_bootstrap.stat.exists
 
     - name: 1. Copy the test key to try a real login
       ansible.builtin.copy:
@@ -246,3 +257,6 @@
     - name: 12. The marker matches the installed static configuration
       ansible.builtin.assert:
         that: (verify_marker.content | b64decode | trim) == verify_static.stat.checksum
+
+- name: Verify the deploy entry point
+  ansible.builtin.import_playbook: verify_deploy.yml

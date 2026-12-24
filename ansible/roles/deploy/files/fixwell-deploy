@@ -1,0 +1,474 @@
+#!/bin/bash
+# Managed by Ansible.
+#
+# Deploys one project from a Compose file read on standard input.
+#
+#   fixwell-deploy <project> <commit-sha>                 deploy
+#   fixwell-deploy --check [<project> [<host>...]]        only apply the policy
+#
+# This is a security boundary: the arguments and standard input come from whoever
+# holds a project's deploy key. The policy is an allow list and is applied to the
+# model that `docker compose config` produces. That model, not the file that was
+# received, is what gets installed.
+set -euo pipefail
+
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+umask 077
+
+readonly root_dir=/opt/fixwell
+readonly conf_dir=/etc/fixwell-deploy
+readonly run_dir=/run/fixwell-deploy
+# Compose reads files while it parses (include, extends, env_file, label_file), so
+# it parses as a user that can read nothing of the server or of other projects.
+readonly check_user=fixwell-check
+
+mode=deploy
+work=''
+project=''
+installed=0
+
+# A closed SSH connection must not stop a half-finished deploy, so failing to
+# print is never an error.
+say() {
+	printf '%s\n' "$*" 2>/dev/null || true
+	if [ "$mode" = deploy ]; then
+		logger -t fixwell-deploy -- "$project: $*" 2>/dev/null || true
+	fi
+}
+
+die() {
+	local status=$1
+	shift
+	say "refused: $*"
+	exit "$status"
+}
+
+usage() {
+	die 64 "usage: fixwell-deploy <project> <commit-sha>, with the Compose file on standard input"
+}
+
+valid_project() {
+	[[ $1 =~ ^[a-z][a-z0-9-]{0,30}$ ]]
+}
+
+limited() {
+	local seconds=$1
+	shift
+	# macOS, where --check also runs, has no `timeout`.
+	if command -v timeout >/dev/null; then
+		timeout --kill-after=10 "$seconds" "$@"
+	else
+		"$@"
+	fi
+}
+
+# Prints the normalised model of the file $1. Every profile is selected: without
+# that, `config` leaves profiled services out and they would go unchecked.
+normalise() {
+	local file=$1
+	local -a as=() vars
+	vars=("PATH=$PATH" "IMAGE_TAG=$tag"
+		COMPOSE_EXPERIMENTAL_GIT_REMOTE=false COMPOSE_EXPERIMENTAL_OCI_REMOTE=false)
+	if [ "$(id -u)" -eq 0 ]; then
+		as=(setpriv "--reuid=$check_user" "--regid=$check_user" --clear-groups --no-new-privs)
+		vars+=("HOME=$sandbox" "DOCKER_CONFIG=$sandbox")
+	else
+		vars+=("HOME=$HOME")
+		if [ -n "${DOCKER_CONFIG:-}" ]; then vars+=("DOCKER_CONFIG=$DOCKER_CONFIG"); fi
+	fi
+	(cd "$sandbox" && limited 30 ${as[@]+"${as[@]}"} env -i "${vars[@]}" \
+		docker compose -p "$project" --project-directory "$sandbox" \
+		--env-file "$sandbox/.env" -f "$file" --profile '*' \
+		config --format json --no-env-resolution </dev/null)
+}
+
+# Compose's messages can quote interpolated values from .env: during a deploy they
+# go to the journal, which only root reads, never to the caller.
+normalise_or_refuse() {
+	local file=$1 out=$2
+	if normalise "$file" >"$out" 2>"$work/compose.err"; then
+		return 0
+	fi
+	if [ "$mode" = check ]; then
+		cat "$work/compose.err" >&2
+	else
+		logger -t fixwell-deploy <"$work/compose.err" 2>/dev/null || true
+	fi
+	die 65 "docker compose cannot read the Compose file (run 'docker compose config' on it)"
+}
+
+# One line per violation; no output means the model is accepted. Values are never
+# printed, only names that are keys of the file.
+# shellcheck disable=SC2016 # jq variables, not shell variables
+readonly policy='
+def present: . != null and . != [] and . != {} and . != "";
+def unknown($allowed): keys_unsorted[] | select((startswith("x-") or IN($allowed[])) | not);
+def own: . == $project or startswith($project + "-");
+def resource_name: test("^[a-z0-9][a-z0-9-]*\\z") and own;
+
+def on_edge($nets):
+  [(.networks // {}) | keys[] | $nets[.] | select(.name == "edge")] | length > 0;
+
+def label_name($k):
+  if ($raw | contains($k)) then "label " + ($k | @json) else "a label" end;
+
+def rule_ok($hosts):
+  (capture("^Host\\(`(?<host>[a-z0-9.-]+)`\\)( && (PathPrefix|Path)\\(`/[A-Za-z0-9._~/-]*`\\))?\\z")
+   | .host | IN($hosts[])) // false;
+
+def middleware_ref:
+  . == "csp-baseline@file" or (sub("@docker$"; "") | resource_name);
+
+def traefik_label($k; $v; $hosts):
+  if $k == "traefik.enable" then ($v | IN("true", "false"))
+  elif $k == "traefik.docker.network" then $v == "edge"
+  elif ($k | test("^traefik\\.http\\.routers\\.[a-z0-9-]+\\.(rule|entrypoints|tls|service|middlewares)\\z")) then
+    ($k | split(".")) as $p
+    | ($p[3] | resource_name)
+      and (if $p[4] == "rule" then ($v | rule_ok($hosts))
+           elif $p[4] == "entrypoints" then $v == "websecure"
+           elif $p[4] == "tls" then $v == "true"
+           elif $p[4] == "service" then ($v | resource_name)
+           else ($v | split(",") | length > 0 and all(.[]; middleware_ref))
+           end)
+  elif ($k | test("^traefik\\.http\\.services\\.[a-z0-9-]+\\.loadbalancer\\.(server\\.port|server\\.scheme|passhostheader|healthcheck\\.(path|interval|timeout))\\z")) then
+    ($k | split(".")[3] | resource_name)
+    and (if ($k | endswith(".server.port")) then ($v | test("^[0-9]{1,5}\\z"))
+         elif ($k | endswith(".server.scheme")) then ($v | IN("http", "https", "h2c"))
+         else true end)
+  elif ($k | test("^traefik\\.http\\.middlewares\\.[a-z0-9-]+\\.(ratelimit\\.(average|period|burst|sourcecriterion\\.ipstrategy\\.depth)|stripprefix\\.prefixes)\\z")) then
+    ($k | split(".")[3] | resource_name)
+  else false
+  end;
+
+def labels($hosts):
+  (.labels // {}) as $l
+  | ($l | to_entries[]
+     | .key as $k | (.value | tostring) as $v | ($k | ascii_downcase) as $low
+     # Traefik folds case beyond ASCII: a look-alike letter must not slip past.
+     | if ($k | test("^[ -~]+\\z") | not) then "label keys must be printable ASCII"
+       elif ($low | startswith("com.docker.")) then label_name($k) + " is reserved"
+       elif ($low | startswith("traefik")) and (traefik_label($k; $v; $hosts) | not)
+       then "Traefik " + label_name($k) + " is not allowed (name or value)"
+       else empty end),
+    # A router without a rule would get one that Traefik makes up.
+    ($l | keys[] | select(test("^traefik\\.http\\.routers\\.[a-z0-9-]+\\."))
+     | split(".")[3] | select($l["traefik.http.routers." + . + ".rule"] == null)
+     | "Traefik router " + . + " has no rule");
+
+def mounts($vols):
+  (.volumes // [])[]
+  | if .type == "bind" or .type == "npipe" then "bind mounts are not allowed (no host paths, no Docker socket)"
+    elif (.type | IN("volume", "tmpfs") | not) then "only named volumes and tmpfs mounts are allowed"
+    elif ([unknown(["type", "source", "target", "read_only", "volume", "tmpfs"])] | length) > 0
+      or ([(.volume // {}) | unknown(["nocopy", "subpath"])] | length) > 0
+    then "a volume has an option that is not allowed"
+    elif .source != null and ((.source as $s | $vols | has($s)) | not)
+    then "a volume is not declared under the top-level volumes"
+    else empty end;
+
+def security_opts:
+  (.security_opt // [])[]
+  | if IN("no-new-privileges:true", "no-new-privileges") then empty
+    elif test("^(seccomp|apparmor)[:=]unconfined\\z|^label[:=]disable\\z") then "security_opt " + . + " is not allowed"
+    else "security_opt may only be no-new-privileges:true" end;
+
+def service($name; $nets; $vols; $hosts):
+  (if ($name | test("^[a-z][a-z0-9_-]*\\z") | not) then "the name may only hold a-z, 0-9, - and _" else empty end),
+  (if ($name | IN("traefik", "socket-proxy", "acme-init")) then "the name is reserved for the proxy" else empty end),
+  # On the shared network a name answers DNS for every project: a "db" there
+  # would receive other projects database connections.
+  (if on_edge($nets) and ($name != "web") and ($name | own | not)
+   then "a service on edge must be named web or start with the project name" else empty end),
+  # With raw sockets a container can answer ARP for its neighbours and take their traffic.
+  (if on_edge($nets) and ([(.cap_drop // [])[] | select(IN("ALL", "NET_RAW", "CAP_NET_RAW"))] | length) == 0
+   then "a service on edge must drop NET_RAW (cap_drop: [ALL])" else empty end),
+  (if (.image | type) != "string" or (.image | test("^[a-z0-9][A-Za-z0-9._/:@-]*\\z") | not)
+   then "a valid image is required" else empty end),
+  (if .privileged != null and .privileged != false then "privileged is not allowed" else empty end),
+  (if .network_mode == "host" then "network_mode host is not allowed"
+   elif (.network_mode | present) and .network_mode != "none" then "network_mode other than none is not allowed"
+   else empty end),
+  (("pid", "ipc", "userns_mode", "cgroup", "uts") as $k
+   | if (.[$k] | present) then $k + (if .[$k] == "host" then " host" else "" end) + " is not allowed" else empty end),
+  (if (.cap_add | present) then "cap_add is not allowed" else empty end),
+  (if (.devices | present) then "devices are not allowed" else empty end),
+  (if (.ports | present) then "published ports are not allowed" else empty end),
+  (if (.volumes_from | present) then "volumes_from is not allowed" else empty end),
+  security_opts,
+  mounts($vols),
+  ((.env_file // [])[] | select(.path != $env_file) | "env_file may only be the .env of the project"),
+  ((.networks // {}) | to_entries[]
+   | (if (.key as $n | $nets | has($n)) | not then "a network is not declared" else empty end),
+     (if (.value | present) then "network options (aliases, addresses) are not allowed" else empty end)),
+  labels($hosts),
+  (unknown(["image", "command", "entrypoint", "environment", "env_file", "healthcheck", "depends_on",
+            "labels", "networks", "volumes", "restart", "read_only", "user", "cap_drop", "security_opt",
+            "mem_limit", "mem_reservation", "memswap_limit", "cpus", "cpu_shares", "pids_limit", "tmpfs",
+            "shm_size", "working_dir", "stop_grace_period", "stop_signal", "init", "profiles", "expose",
+            "network_mode", "privileged", "pid", "ipc", "userns_mode", "cgroup", "uts",
+            "cap_add", "devices", "ports", "volumes_from"])
+   | "the key " + (. | @json) + " is not allowed");
+
+($hosts | split("\n") | map(select(. != ""))) as $hosts
+| (.networks // {}) as $nets
+| (.volumes // {}) as $vols
+| (unknown(["name", "services", "networks", "volumes"]) | "top-level " + (. | @json) + " is not allowed"),
+  (if (.services | present) then empty else "there is no service" end),
+  ($nets | to_entries[]
+   | .key as $key | .value
+   | (unknown(["name", "ipam", "external", "internal", "driver"])
+      | "network " + $key + ": the key " + (. | @json) + " is not allowed"),
+     (if (.ipam | present) then "network " + $key + ": ipam is not allowed" else empty end),
+     (if .driver != null and .driver != "bridge" then "network " + $key + ": only the bridge driver is allowed" else empty end),
+     (if .external == true
+      then (if .name == "edge" then empty else "network " + $key + ": the only external network allowed is edge" end)
+      elif .name != $project + "_" + $key then "network " + $key + ": a custom name is not allowed"
+      else empty end)),
+  ($vols | to_entries[]
+   | .key as $key | .value // {}
+   | if .external == true then "volume " + $key + ": external volumes are not allowed"
+     elif ([unknown(["name"])] | length) > 0 then "volume " + $key + ": drivers, options and labels are not allowed"
+     elif .name != $project + "_" + $key then "volume " + $key + ": a custom name is not allowed"
+     else empty end),
+  ((.services // {}) | to_entries[]
+   | .key as $name | .value
+   | "service " + $name + ": " + service($name; $nets; $vols; $hosts))
+'
+
+# Extension fields are free for the author to use and are not installed.
+# shellcheck disable=SC2016
+readonly strip='
+def clean: with_entries(select(.key | startswith("x-") | not));
+clean
+| .services |= ((. // {}) | map_values(clean))
+| if .networks then .networks |= map_values(clean) else . end
+| if .volumes then .volumes |= map_values((. // {}) | clean) else . end
+'
+
+# Older releases ignore --no-env-resolution and copy the content of every env_file
+# into the model, which would leave the env_file rule with nothing to check.
+require_compose() {
+	local version
+	version=$(docker compose version --short 2>/dev/null) || die 70 "Docker Compose is not available"
+	version=${version#v}
+	[[ ${version%%.*} =~ ^[0-9]+$ ]] && [ "${version%%.*}" -ge 5 ] ||
+		die 70 "Docker Compose 5 or later is needed, this is $version"
+}
+
+# Writes the model to be installed to $work/model.json, or refuses.
+validate() {
+	local violations
+	cp "$work/input" "$sandbox/compose.yml"
+	chown_sandbox
+	normalise_or_refuse "$sandbox/compose.yml" "$work/first.json"
+	jq "$strip" "$work/first.json" >"$work/model.json" 2>/dev/null || die 65 "unexpected Compose model"
+
+	# Compose reads the model again at every later command. It has to read back as
+	# exactly what is checked here.
+	cp "$work/model.json" "$sandbox/model.json"
+	chown_sandbox
+	normalise_or_refuse "$sandbox/model.json" "$work/second.json"
+	jq -S . "$work/model.json" >"$work/model.sorted"
+	jq -S "$strip" "$work/second.json" >"$work/second.sorted" 2>/dev/null || die 65 "unexpected Compose model"
+	cmp -s "$work/model.sorted" "$work/second.sorted" || die 65 "the Compose model does not read back unchanged"
+
+	violations=$(jq -r --arg project "$project" --arg env_file "$sandbox/.env" \
+		--arg hosts "$hosts" --rawfile raw "$work/input" "$policy" "$work/second.json" 2>/dev/null) ||
+		die 65 "the policy could not be applied"
+	if [ -n "$violations" ]; then
+		while IFS= read -r line; do say "refused: $line"; done <<<"$violations"
+		exit 65
+	fi
+
+	# It was parsed next to a copy of .env; the installed model names the real one.
+	jq --arg env_file "$project_dir/.env" \
+		'(.services[] | select(.env_file) | .env_file[].path) = $env_file' \
+		"$work/model.json" >"$work/install.json"
+}
+
+chown_sandbox() {
+	if [ "$(id -u)" -eq 0 ]; then
+		chown -R "$check_user:$check_user" "$sandbox"
+	fi
+}
+
+read_input() {
+	local max=65536
+	if [ -r "$conf_dir/max-compose-bytes" ]; then
+		max=$(<"$conf_dir/max-compose-bytes")
+	fi
+	limited 60 head -c "$((max + 1))" >"$work/input" || die 65 "the Compose file did not arrive"
+	[ "$(wc -c <"$work/input")" -le "$max" ] || die 65 "the Compose file is larger than $max bytes"
+	[ -s "$work/input" ] || die 65 "no Compose file on standard input"
+}
+
+make_workspace() {
+	local base=${TMPDIR:-/tmp}
+	if [ "$(id -u)" -eq 0 ]; then
+		id "$check_user" >/dev/null 2>&1 || die 70 "the user $check_user does not exist"
+		install -d -o root -g root -m 0755 "$run_dir"
+		base=$run_dir
+	fi
+	work=$(mktemp -d "$base/work.XXXXXX")
+	sandbox=$(mktemp -d "$base/sandbox.XXXXXX")
+	sandbox=$(cd "$sandbox" && pwd -P)
+}
+
+compose() {
+	env -i "PATH=$PATH" HOME=/root "IMAGE_TAG=$tag" \
+		docker compose -p "$project" --project-directory "$project_dir" \
+		-f "$project_dir/compose.yml" "$@" </dev/null
+}
+
+# Output of pull and up can quote values too: journal only.
+quietly() {
+	"$@" 2>&1 | logger -t fixwell-deploy 2>/dev/null
+}
+
+# Pins every image to the digest that was pulled, so that the rollback, the nightly
+# reset and a restart run exactly what was checked, whatever happens to the tag
+# later. Writes the result to $work/pinned.json, or fails.
+#
+# Container labels include those baked into the image, which Traefik reads like
+# any other: an image could publish routes that the policy never saw.
+pin_images() {
+	local images image repo pinned keys
+	images=$(jq -er '.services[].image' "$work/install.json") || return 1
+	cp "$work/install.json" "$work/pinned.json"
+	while IFS= read -r image; do
+		pinned=$image
+		if [[ $image != *@* ]]; then
+			repo=$image
+			if [[ ${repo##*/} == *:* ]]; then repo=${repo%:*}; fi
+			repo=${repo#docker.io/}
+			repo=${repo#library/}
+			pinned=$(docker image inspect --format '{{json .RepoDigests}}' -- "$image" 2>/dev/null |
+				jq -er --arg repo "$repo" 'map(select(startswith($repo + "@"))) | first') || return 1
+			jq --arg from "$image" --arg to "$pinned" \
+				'(.services[] | select(.image == $from) | .image) = $to' \
+				"$work/pinned.json" >"$work/pinned.tmp" || return 1
+			mv "$work/pinned.tmp" "$work/pinned.json"
+		fi
+		keys=$(docker image inspect --format '{{json .Config.Labels}}' -- "$pinned" 2>/dev/null |
+			jq -r '(. // {}) | keys[] | select((test("^[ -~]*\\z") | not) or (ascii_downcase | startswith("traefik")))') ||
+			return 1
+		if [ -n "$keys" ]; then
+			say "refused: an image carries Traefik labels of its own"
+			return 1
+		fi
+	done <<<"$images"
+}
+
+install_file() {
+	install -o root -g root -m 0640 "$1" "$2.new"
+	mv -f "$2.new" "$2"
+}
+
+rollback() {
+	installed=0
+	if [ -f "$project_dir/compose.yml.previous" ]; then
+		say "failed: restoring the previous version"
+		install_file "$project_dir/compose.yml.previous" "$project_dir/compose.yml"
+		install_file "$project_dir/.image-tag.previous" "$project_dir/.image-tag"
+		tag=$(<"$project_dir/.image-tag")
+		if quietly compose up -d --wait --wait-timeout 180 --remove-orphans --no-build; then
+			say "the previous version is running"
+		else
+			say "the previous version did not come back up either: see the journal of the server"
+		fi
+	else
+		say "failed: removing the first version"
+		quietly compose --profile '*' down --remove-orphans || true
+		rm -f "$project_dir/compose.yml" "$project_dir/.image-tag"
+	fi
+}
+
+on_exit() {
+	local status=$?
+	set +e
+	if [ "$installed" = 1 ]; then
+		rollback
+		status=1
+	fi
+	rm -rf "${work:?}" "${sandbox:?}"
+	exit "$status"
+}
+
+deploy() {
+	rm -f "$project_dir/compose.yml.previous" "$project_dir/.image-tag.previous"
+	if [ -f "$project_dir/compose.yml" ] && [ -f "$project_dir/.image-tag" ]; then
+		install_file "$project_dir/compose.yml" "$project_dir/compose.yml.previous"
+		install_file "$project_dir/.image-tag" "$project_dir/.image-tag.previous"
+	fi
+
+	installed=1
+	printf '%s\n' "$tag" >"$work/tag"
+	install_file "$work/install.json" "$project_dir/compose.yml"
+	install_file "$work/tag" "$project_dir/.image-tag"
+	say "installed the Compose file"
+
+	say "pulling images"
+	quietly compose --profile '*' pull || die 1 "pull failed (details in the journal of the server)"
+	pin_images || die 1 "the images were not accepted"
+	install_file "$work/pinned.json" "$project_dir/compose.yml"
+
+	say "starting, then waiting for the health checks"
+	quietly compose up -d --wait --wait-timeout 180 --remove-orphans --no-build ||
+		die 1 "the new version did not become healthy (details in the journal of the server)"
+	installed=0
+	say "deployed $tag"
+}
+
+sandbox=''
+hosts=''
+project_dir=''
+tag=0000000000000000000000000000000000000000
+
+if [ "${1:-}" = --check ]; then
+	mode=check
+	shift
+	project=${1:-demo}
+	valid_project "$project" || usage
+	if [ "$#" -gt 1 ]; then
+		shift
+		hosts=$(printf '%s\n' "$@")
+	else
+		hosts=$project.localhost
+	fi
+else
+	[ "$#" -eq 2 ] || usage
+	valid_project "$1" || usage
+	[[ $2 =~ ^[0-9a-f]{40}$ ]] || usage
+	project=$1
+	tag=$2
+	[ "$project" != traefik ] && [ -d "$root_dir/$project" ] && [ -f "$conf_dir/projects/$project" ] ||
+		die 64 "unknown project"
+	hosts=$(<"$conf_dir/projects/$project")
+fi
+
+require_compose
+trap on_exit EXIT
+make_workspace
+read_input
+
+if [ "$mode" = check ]; then
+	: >"$sandbox/.env"
+	validate
+	say "ok: the Compose file is accepted"
+	exit 0
+fi
+
+project_dir=$root_dir/$project
+# From here on a lost connection must not interrupt the work.
+trap '' HUP INT PIPE TERM
+
+exec 9>"$run_dir/$project.lock"
+flock -w 300 9 || die 75 "another deploy of this project is still running"
+
+[ -f "$project_dir/.env" ] || die 70 "the project has no .env file"
+cp "$project_dir/.env" "$sandbox/.env"
+validate
+say "the Compose file is accepted"
+deploy

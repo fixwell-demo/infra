@@ -1,0 +1,7 @@
+services:
+  web:
+    image: traefik/whoami:v1.12.0
+    networks: [edge]
+networks:
+  edge:
+    external: true

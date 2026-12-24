@@ -9,7 +9,7 @@ STAMP := $(VENV)/.installed
 export RUN_AS := $(shell id -u):$(shell id -g)
 TOOL := docker compose -f tools/compose.yml run --rm -T
 
-.PHONY: help venv check test fmt fmt-fix validate tftest tf-init tf-plan tf-apply inventory tflint ansible-lint shellcheck trivy gitleaks audit test-traefik
+.PHONY: help venv check test fmt fmt-fix validate tftest tf-init tf-plan tf-apply inventory tflint ansible-lint shellcheck trivy gitleaks audit test-traefik test-deploy-policy provision
 
 help: ## Show this help
 	@awk -F':.*## ' '/^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -23,7 +23,7 @@ $(STAMP): requirements.txt
 
 check: fmt validate tftest tflint ansible-lint shellcheck trivy gitleaks audit ## Run every static check
 
-test: test-traefik test-ansible ## Run every test that starts containers
+test: test-deploy-policy test-traefik test-ansible ## Run every test that starts containers
 
 fmt: ## Check Terraform formatting
 	$(TOOL) terraform fmt -check -recursive -diff
@@ -63,6 +63,21 @@ inventory: ## Write the Ansible inventory from the Terraform outputs
 			"$$ip" "$$user" "$$user" \
 			> ansible/inventory/hosts.ini
 
+# .env is read line by line and never evaluated, so no value is run by a shell or
+# shows up in Make's output. Extra ansible-playbook arguments go in ARGS.
+provision: $(STAMP) ## Configure the real server with Ansible (needs the inventory and .env)
+	@test -f ansible/inventory/hosts.ini || { \
+		echo "ansible/inventory/hosts.ini is missing: run 'make inventory' (or copy hosts.example.ini)." >&2; exit 1; }
+	@if [ -f .env ]; then \
+		while IFS= read -r line || [ -n "$$line" ]; do \
+			line="$${line%$$'\r'}"; name="$${line%%=*}"; value="$${line#*=}"; \
+			[[ "$$line" == *=* && "$$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$$ && -n "$$value" ]] || continue; \
+			if [[ "$$value" == \"*\" || "$$value" == \'*\' ]]; then value="$${value:1:$${#value}-2}"; fi; \
+			export "$$name=$$value"; \
+		done < .env; \
+	fi; \
+	cd ansible && PATH="$(CURDIR)/$(VENV)/bin:$$PATH" ansible-playbook site.yml $(ARGS)
+
 tflint: ## Lint Terraform
 	$(TOOL) tflint --init --config=/workspace/terraform/.tflint.hcl
 	$(TOOL) tflint --recursive --config=/workspace/terraform/.tflint.hcl
@@ -72,7 +87,7 @@ ansible-lint: $(STAMP) ## Lint the Ansible code
 	PATH="$(CURDIR)/$(VENV)/bin:$$PATH" ANSIBLE_CONFIG=ansible/ansible.cfg ansible-lint ansible
 
 shellcheck: ## Lint the shell scripts
-	git ls-files -z --cached --others --exclude-standard '*.sh' | xargs -0 $(TOOL) shellcheck
+	git ls-files -z --cached --others --exclude-standard '*.sh' 'ansible/roles/*/files/fixwell-*' | xargs -0 $(TOOL) shellcheck
 
 # Scanners that walk a directory get a copy of the files that are tracked or not
 # ignored, so files such as .env never reach them and a laptop sees what CI sees.
@@ -101,6 +116,9 @@ gitleaks: ## Scan the git history and the working tree for secrets
 
 audit: $(STAMP) ## Check the Python dependencies for known vulnerabilities
 	$(VENV)/bin/pip-audit -r requirements.txt
+
+test-deploy-policy: ## Check which Compose files the deploy script accepts (no containers)
+	bash ansible/roles/deploy/tests/policy.sh
 
 test-traefik: ## Start the local Traefik stack and check headers, rate limit and exposure
 	bash traefik/tests/headers.sh

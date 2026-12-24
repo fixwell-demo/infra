@@ -3,7 +3,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
 PubkeyAuthentication yes
-AllowUsers {{ base_admin_user }}
+AllowUsers {{ base_ssh_allow_users | join(' ') }}
 MaxAuthTries 3
 X11Forwarding no
 AllowAgentForwarding no

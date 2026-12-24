@@ -14,8 +14,8 @@ entries:
     status: planned
     url:
     try:
-    source:
-    tests:
+    source: ansible/roles/
+    tests: ansible/molecule/default/verify.yml
     runs:
   - skill: cloudflare-dns-waf
     title: Cloudflare DNS, proxy and WAF rules as code

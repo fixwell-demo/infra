@@ -1,0 +1,9 @@
+x-power: &power
+  privileged: true
+services:
+  web:
+    image: traefik/whoami:v1.12.0
+  tool:
+    <<: *power
+    image: traefik/whoami:v1.12.0
+    profiles: [tools]

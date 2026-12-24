@@ -1,7 +1,11 @@
 ---
 base_admin_user: "{{ fixwell_admin_user }}"
 # Public keys allowed to log in as the admin user. The role refuses to run while empty.
-base_admin_authorized_keys: []
+# By default the key Terraform installs, read from the environment of the machine that runs Ansible.
+base_admin_authorized_keys: "{{ [lookup('ansible.builtin.env', 'TF_VAR_ssh_public_key')] | select | list }}"
+# Accounts sshd accepts logins for; the admin user has to be one of them.
+base_ssh_allow_users:
+  - "{{ base_admin_user }}"
 base_ufw_allowed_tcp:
   - 80
   - 443

@@ -1,0 +1,9 @@
+---
+deploy_user: "{{ fixwell_deploy_user }}"
+# One entry per project:
+#   - name: hub                # the directory under fixwell_root and the Compose project
+#     public_key: ssh-ed25519 AAAA... hub-deploy   # its own key, never an admin key
+#     hosts: [fixwelldemo.com] # the only host names its routes may claim
+deploy_projects: []
+deploy_reset_time: "03:00"
+deploy_max_compose_bytes: 65536

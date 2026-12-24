@@ -1,0 +1,10 @@
+# Managed by Ansible.
+[Unit]
+Description=Nightly reset of the Fixwell projects
+
+[Timer]
+OnCalendar=*-*-* {{ deploy_reset_time }}:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

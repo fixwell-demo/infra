@@ -1,0 +1,4 @@
+# Managed by Ansible. One key per project, each able to deploy that project only.
+{% for project in deploy_projects %}
+restrict,command="sudo -n /usr/local/bin/fixwell-deploy {{ project.name }} \"$SSH_ORIGINAL_COMMAND\"" {{ project.public_key | trim }}
+{% endfor %}

@@ -1,0 +1,5 @@
+# policy.sh puts the path of a file of its own in place of the placeholder.
+services:
+  web:
+    image: traefik/whoami:v1.12.0
+    env_file: OTHER_ENV_FILE

@@ -1,0 +1,43 @@
+#!/bin/bash
+# Managed by Ansible.
+#
+# Runs the `reset` service of every deployed project that has one. A project that
+# fails does not stop the others; the exit status tells that one failed.
+set -euo pipefail
+
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+readonly run_dir=/run/fixwell-deploy
+failed=0
+
+install -d -o root -g root -m 0755 "$run_dir"
+shopt -s nullglob
+
+for file in /opt/fixwell/*/compose.yml; do
+	dir=${file%/compose.yml}
+	project=${dir##*/}
+	if [ "$project" = traefik ]; then continue; fi
+
+	# The subshell releases the lock, shared with fixwell-deploy, when it ends.
+	if ! (
+		exec 9>"$run_dir/$project.lock"
+		flock -w 600 9
+		tag=''
+		if [ -f "$dir/.image-tag" ]; then tag=$(<"$dir/.image-tag"); fi
+		compose() {
+			env -i "PATH=$PATH" HOME=/root "IMAGE_TAG=$tag" \
+				docker compose -p "$project" --project-directory "$dir" -f "$file" "$@" </dev/null
+		}
+		services=$(compose --profile '*' config --services)
+		if grep -qx reset <<<"$services"; then
+			echo "$project: resetting"
+			compose run --rm -T reset
+		fi
+	); then
+		echo "$project: reset failed" >&2
+		failed=1
+	fi
+done
+
+exit "$failed"
