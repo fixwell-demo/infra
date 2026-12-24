@@ -21,3 +21,7 @@ updates:
     directory: /tools
     schedule:
       interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /traefik
+    schedule:
+      interval: weekly

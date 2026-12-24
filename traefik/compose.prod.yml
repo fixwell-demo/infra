@@ -1,5 +1,9 @@
 # Server additions: wildcard certificate and the values ACME needs.
 services:
+  socket-proxy:
+    # No fallback on the server: with the wrong group the proxy cannot read the socket.
+    user: "65534:${DOCKER_GID:?set DOCKER_GID to the group id that owns /var/run/docker.sock}"
+
   traefik:
     environment:
       # Read by the ACME client: a token with Zone Read and DNS Edit on the zone.
@@ -11,7 +15,9 @@ services:
     command:
       - >-
         sed "s|email: \"\"|email: \"$$ACME_EMAIL\"|" /etc/traefik/traefik.yml > /tmp/traefik.yml
-        && exec traefik --configfile=/tmp/traefik.yml
+        && grep -qF "email: \"$$ACME_EMAIL\"" /tmp/traefik.yml
+        || { echo "ACME_EMAIL was not written into the configuration" >&2; exit 1; };
+        exec traefik --configfile=/tmp/traefik.yml
     tmpfs:
       - /tmp
     volumes:

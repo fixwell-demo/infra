@@ -41,8 +41,16 @@ It refuses to run while the local stack is up.
 docker compose -f compose.yml -f compose.prod.yml up -d --wait
 ```
 
-It needs the `edge` network and, in the environment or an `.env` file, `CF_DNS_API_TOKEN`
-(Zone Read and DNS Edit on the zone), `ACME_EMAIL` and `DOCKER_GID`.
+It needs the `edge` network and, in the environment or an `.env` file next to the
+Compose files:
+
+| Variable | Value |
+|---|---|
+| `CF_DNS_API_TOKEN` | Cloudflare token with Zone Read and DNS Edit on the zone (the root `.env.example` calls it `CLOUDFLARE_API_TOKEN`) |
+| `ACME_EMAIL` | address of the ACME account |
+| `DOCKER_GID` | `stat -c %g /var/run/docker.sock` on the server |
+
+The stack refuses to start when one is missing.
 
 ## Publishing a service
 
@@ -66,3 +74,8 @@ Then open <http://127.0.0.1:8080/dashboard/>. It has no login, and containers on
 Behind Cloudflare each visitor has their own limit. Requests that reach the server
 directly all share one limit, so the server firewall should accept ports 80 and 443
 from Cloudflare only. The Cloudflare ranges are listed in `traefik.yml`.
+
+Point only A records at the server. Docker hands IPv6 connections to a container
+on an IPv4 network with the bridge gateway as their source, so Traefik would not
+recognise Cloudflare and those visitors would share one limit too. Cloudflare still
+serves visitors over IPv6 at its edge.
