@@ -58,6 +58,13 @@ valid_project() {
 	[[ $1 =~ ^[a-z][a-z0-9-]{0,30}$ ]]
 }
 
+# Directories of the server's own under the projects' root.
+require_unreserved() {
+	case $1 in
+		traefik | backups) die 64 "the name $1 is reserved for the server" ;;
+	esac
+}
+
 limited() {
 	local seconds=$1
 	shift
@@ -222,6 +229,9 @@ def service($name; $nets; $vols; $hosts):
 | (.volumes // {}) as $vols
 | (unknown(["name", "services", "networks", "volumes"]) | "top-level " + (. | @json) + " is not allowed"),
   (if (.services | present) then empty else "there is no service" end),
+  # Bounds what one project can make the server upload every night.
+  (if ([$vols[] | (. // {}) | select(.labels | present)] | length) > 1
+   then "only one volume may carry the label fixwell.backup=true" else empty end),
   ($nets | to_entries[]
    | .key as $key | .value
    | (unknown(["name", "ipam", "external", "internal", "driver"])
@@ -430,7 +440,8 @@ on_exit() {
 lock() {
 	install -d -o root -g root -m 0755 "$run_dir"
 	exec 9>"$run_dir/$project.lock"
-	flock -w 300 9 || die 75 "another deploy of this project is still running"
+	flock -w 300 9 ||
+		die 75 "the project is still locked: another deploy, the nightly reset or the backup holds it"
 }
 
 deploy() {
@@ -477,6 +488,7 @@ if [ "${1:-}" = --check ]; then
 	shift
 	project=${1:-demo}
 	valid_project "$project" || usage
+	require_unreserved "$project"
 	if [ "$#" -gt 1 ]; then
 		shift
 		hosts=$(printf '%s\n' "$@")
@@ -487,7 +499,8 @@ elif [ "${1:-}" = --recover ]; then
 	[ "$#" -eq 2 ] || usage
 	project=$2
 	valid_project "$project" || usage
-	[ "$project" != traefik ] && [ -d "$root_dir/$project" ] || die 64 "unknown project"
+	require_unreserved "$project"
+	[ -d "$root_dir/$project" ] || die 64 "unknown project"
 	require_compose
 	project_dir=$root_dir/$project
 	marker=$project_dir/.deploying
@@ -501,7 +514,8 @@ else
 	[[ $2 =~ ^[0-9a-f]{40}$ ]] || usage
 	project=$1
 	tag=$2
-	[ "$project" != traefik ] && [ -d "$root_dir/$project" ] && [ -f "$conf_dir/projects/$project" ] ||
+	require_unreserved "$project"
+	[ -d "$root_dir/$project" ] && [ -f "$conf_dir/projects/$project" ] ||
 		die 64 "unknown project"
 	hosts=$(<"$conf_dir/projects/$project")
 fi

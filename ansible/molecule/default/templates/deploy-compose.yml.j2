@@ -28,13 +28,14 @@ services:
   backup:
     image: "{{ verify_shell_image }}"
     profiles: [backup]
-    # A new content on every run; the two files make it fail or hang.
+    # A new content on every run; the three files make it fail, hang or be slow.
     entrypoint:
       - sh
       - -c
       - >-
         if [ -e /dump/fail ]; then exit 1; fi;
         if [ -e /dump/hang ]; then sleep 600; fi;
+        if [ -e /dump/slow ]; then sleep 10; fi;
         cat /proc/sys/kernel/random/uuid > /dump/data.tmp && mv /dump/data.tmp /dump/data
     network_mode: none
     volumes:

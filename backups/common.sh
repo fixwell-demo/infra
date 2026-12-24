@@ -57,6 +57,7 @@ restic_run() {
     [ -z "${RESTIC_COMPRESSION:-}" ] || export RESTIC_COMPRESSION
     exec docker run --rm \
       --read-only --cap-drop ALL --security-opt no-new-privileges \
+      --label "fixwell.backup.run=${FIXWELL_BACKUP_RUN:-manual}" \
       --tmpfs /tmp --tmpfs /cache -e RESTIC_CACHE_DIR=/cache \
       -e RESTIC_REPOSITORY -e RESTIC_PASSWORD -e RESTIC_COMPRESSION \
       -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \

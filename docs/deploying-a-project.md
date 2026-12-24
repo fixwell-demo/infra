@@ -158,7 +158,9 @@ unchecked file in place. If it stopped after installing the new version but befo
 that version was healthy, the next deploy or the nightly reset first puts the
 previous one back.
 
-Deploys of one project run one at a time; a second one waits up to five minutes.
+Deploys of one project run one at a time, and not while the nightly reset or the
+[backup](#backups) works on that project; a deploy waits up to five minutes for
+its turn.
 The job log shows each step and why a file was refused. The output of Docker
 Compose can quote secrets, so it goes to the server's journal only
 (`journalctl -t fixwell-deploy`).
@@ -237,39 +239,46 @@ volumes:
       fixwell.backup: "true"
 ```
 
+- One volume per project may carry the label, and it may hold at most 1024 MiB; a
+  larger one is not uploaded.
 - Only labelled volumes are uploaded. Never label the database's own volume:
   copying the files of a running database does not give a usable backup.
 - The `backup` service writes a fresh dump, and any files worth keeping such as
   uploads, into the volume **on every run**, and exits 0. It exits non-zero when it
   fails. Write to a temporary name and rename, so a failure keeps the previous dump.
+- A dump may take four minutes; then it is stopped and counts as failed.
 - A volume that is empty, or holds no non-empty file written in the last hour,
-  fails the run.
+  fails the project.
 - Docker sets the label only when it creates a volume. Adding it to a volume that
   already exists does nothing: use a new volume for the dumps.
-- A volume that is no longer written to still carries its label and fails every
-  run. Ask the infra side to remove it when you drop or rename it.
+- A volume that is no longer written to still carries its label and fails the
+  project on every run. Ask the infra side to remove it when you drop or rename it.
 
 ### When it runs
 
-Daily at 02:30 UTC, before the nightly reset, or at the next start if the server
-was off then. The server runs `docker compose run --rm -T backup` for each
-project that has the service, then uploads all labelled volumes, encrypted, as one
-snapshot. All dumps and the upload have one hour together.
+Daily at 02:30 UTC, or at the next start if the server was off then. The nightly
+reset waits for the backup to finish, so it is the day's data that is saved, not
+the fixtures. The server runs `docker compose run --rm -T backup` for each
+project that has the service, then uploads the labelled volumes, encrypted, as one
+snapshot per project: **a project that fails does not hold back the others**. All
+dumps and uploads have one hour together.
 
 A project that is being deployed or reset is waited for, for up to ten minutes.
 If it is still busy, or an earlier deploy of it was interrupted and not undone
-yet, it is not dumped and the run is recorded as failed, naming the project.
+yet, it is not dumped and is recorded as failed. A run with a failed project is a
+failed run, and its log names the project.
 
 ### Retention
 
-7 daily, 4 weekly and 3 monthly snapshots of complete runs. A run in which
-anything failed is kept separately, is never removed automatically, and does not
-cause older snapshots to be removed.
+7 daily, 4 weekly and 3 monthly complete snapshots of each project. A snapshot of
+a run in which that project failed is kept separately and never removed
+automatically, and none of the project's older snapshots are removed in that run.
 
 ### Restoring
 
 Restores are done by the infra side, on the server: ask for one, naming the
-project and volume. A volume is restored into a **new** volume, never over an
+project and volume. By default the latest complete snapshot that holds the volume
+is taken. A volume is restored into a **new** volume, never over an
 existing one, so the running data is not touched; loading it back into the
 project is a separate step, agreed with you. [`backups/README.md`](../backups/README.md)
 has the commands.
@@ -308,7 +317,7 @@ curl -ik --resolve <name>.localhost:18443:127.0.0.1 https://<name>.localhost:184
 1. The project is added to `deploy_projects` in `ansible/group_vars/all.yml` with
    the public half of a new deploy key and the hosts it may route, and the playbook
    is run (`make provision`). It creates `/opt/fixwell/<project>/` and installs the
-   key with its forced command.
+   key with its forced command. The names `traefik` and `backups` are reserved.
 
    ```yaml
    deploy_projects:

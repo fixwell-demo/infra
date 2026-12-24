@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Asks every project for a dump, then uploads the labelled volumes to the restic
-# repository. Exits 0 only if every dump and every step succeeded, and 75 without
-# doing anything if another run holds the lock. A snapshot of a complete run is
-# tagged "nightly", any other "partial".
+# repository, one snapshot per project. A project's snapshot is tagged "nightly"
+# if everything about that project succeeded, "partial" otherwise. Exits 0 only if
+# every project and every step succeeded, and 75 without doing anything if another
+# run holds the lock.
 #
 #   FIXWELL_BACKUP_ENV            settings file (/opt/fixwell/backups/.env)
 #   FIXWELL_ROOT                  directory holding the projects (/opt/fixwell)
@@ -13,6 +14,11 @@
 #   FIXWELL_BACKUP_PROJECT_LOCK_DIR  per-project locks of the deploy and reset
 #                                    scripts (/run/fixwell-deploy)
 #   FIXWELL_BACKUP_PROJECT_LOCK_WAIT_SECONDS  how long to wait for one (600)
+#   FIXWELL_BACKUP_DUMP_TIMEOUT_SECONDS  longest dump of one project (240), below
+#                                    the 300 a deploy waits for the project's lock
+#   FIXWELL_BACKUP_MAX_VOLUME_MB     largest volume that is uploaded, in MiB (1024)
+#   FIXWELL_BACKUP_RUN               value of the fixwell.backup.run label of the
+#                                    containers a run starts (manual)
 set -euo pipefail
 
 # shellcheck source=backups/common.sh
@@ -26,14 +32,21 @@ MAX_AGE=${FIXWELL_BACKUP_MAX_AGE_MINUTES:-60}
 LOCK=$(dirname "$LOG")/backup.lock
 PROJECT_LOCK_DIR=${FIXWELL_BACKUP_PROJECT_LOCK_DIR:-/run/fixwell-deploy}
 PROJECT_LOCK_WAIT=${FIXWELL_BACKUP_PROJECT_LOCK_WAIT_SECONDS:-600}
+DUMP_TIMEOUT=${FIXWELL_BACKUP_DUMP_TIMEOUT_SECONDS:-240}
+MAX_VOLUME_MB=${FIXWELL_BACKUP_MAX_VOLUME_MB:-1024}
+RUN=${FIXWELL_BACKUP_RUN:-manual}
 
 result=failed
-snapshot=""
 volumes=0
 files=0
 bytes_added=0
+# Comma-separated JSON: the names of the projects that failed, and one object for
+# every project.
 failed_projects=""
+projects=""
 problems=0
+# Set by every problem, and cleared before each project.
+bad=0
 
 lock_is_live() {
   local pid
@@ -63,9 +76,9 @@ take_lock() {
 # Runs on every exit, so that a run that stopped half way is on record too.
 finish() {
   local code=$?
-  printf '{"time":"%s","result":"%s","snapshot":"%s","volumes":%d,"files":%d,"bytes_added":%d,"duration_seconds":%d,"failed_projects":[%s]}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$result" "$snapshot" "$volumes" "$files" \
-    "$bytes_added" "$SECONDS" "$failed_projects" >>"$LOG" || code=1
+  printf '{"time":"%s","result":"%s","volumes":%d,"files":%d,"bytes_added":%d,"duration_seconds":%d,"failed_projects":[%s],"projects":[%s]}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$result" "$volumes" "$files" \
+    "$bytes_added" "$SECONDS" "$failed_projects" "$projects" >>"$LOG" || code=1
   [ "$(readlink "$LOCK")" != "$$" ] || rm -f "$LOCK"
   exit "$code"
 }
@@ -82,11 +95,29 @@ trap 'exit 143' TERM
 problem() {
   echo "$1" >&2
   problems=1
+  bad=1
+}
+
+# A name as it goes into the run log and a tag.
+safe() {
+  printf '%s' "${1//[^A-Za-z0-9_.:-]/_}"
+}
+
+has_failed() {
+  case ",$failed_projects," in
+    *",\"$1\","*) return 0 ;;
+  esac
+  return 1
+}
+
+add_failed() {
+  has_failed "$1" || failed_projects="$failed_projects${failed_projects:+,}\"$1\""
 }
 
 dump_failed() {
-  local name=${1//[^A-Za-z0-9_.-]/_}
-  failed_projects="$failed_projects${failed_projects:+,}\"$name\""
+  local name
+  name=$(safe "$1")
+  add_failed "$name"
   problem "dump failed: $name"
 }
 
@@ -95,21 +126,22 @@ field() {
   sed -n "s/.*\"$1\":\"\{0,1\}\([0-9a-f]*\).*/\1/p" <<<"$summary"
 }
 
-[[ $MAX_AGE =~ ^[0-9]+$ ]] || {
-  echo "FIXWELL_BACKUP_MAX_AGE_MINUTES is not a number of minutes: $MAX_AGE" >&2
-  exit 1
+require_number() {
+  [[ $2 =~ ^[0-9]+$ ]] || {
+    echo "$1 is not a number: $2" >&2
+    exit 1
+  }
 }
-
-[[ $PROJECT_LOCK_WAIT =~ ^[0-9]+$ ]] || {
-  echo "FIXWELL_BACKUP_PROJECT_LOCK_WAIT_SECONDS is not a number of seconds: $PROJECT_LOCK_WAIT" >&2
-  exit 1
-}
+require_number FIXWELL_BACKUP_MAX_AGE_MINUTES "$MAX_AGE"
+require_number FIXWELL_BACKUP_PROJECT_LOCK_WAIT_SECONDS "$PROJECT_LOCK_WAIT"
+require_number FIXWELL_BACKUP_DUMP_TIMEOUT_SECONDS "$DUMP_TIMEOUT"
+require_number FIXWELL_BACKUP_MAX_VOLUME_MB "$MAX_VOLUME_MB"
 
 # Runs the dump of one project. It is called in a subshell whose status is tested,
 # which turns `set -e` off: every step is checked here. The lock ends with the
 # subshell.
 dump_project() {
-  local services
+  local services client name deadline
   # The lock that the server's deploy and reset scripts hold while they change or
   # run a project. A machine without flock has no such scripts.
   if command -v flock >/dev/null; then
@@ -127,10 +159,32 @@ dump_project() {
   # Undoing a first deploy removes the file.
   [ -f "$file" ] || return 0
   # Every profile: a dump service is usually kept out of `up` by one.
-  services=$(docker compose -f "$file" --profile '*' config --services) || return 1
+  # Named after the directory, as the deploy and reset scripts do.
+  local -a compose=(docker compose -p "$project" -f "$file")
+  services=$("${compose[@]}" --profile '*' config --services) || return 1
   grep -qx backup <<<"$services" || return 0
   echo "dumping $project"
-  docker compose -f "$file" run --rm -T backup </dev/null
+  name=fixwell-backup-dump-$project-$$
+  "${compose[@]}" run --rm -T --name "$name" --label "fixwell.backup.run=$RUN" backup </dev/null 9>&- &
+  client=$!
+  # Watched here rather than with `timeout`, which does not exist everywhere and
+  # would stop the client but not the container.
+  deadline=$((SECONDS + DUMP_TIMEOUT))
+  while kill -0 "$client" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "$project: the dump took longer than $DUMP_TIMEOUT seconds, stopping it" >&2
+      kill "$client" 2>/dev/null
+      docker rm --force "$name" >/dev/null 2>&1
+      sleep 1
+      kill -9 "$client" 2>/dev/null
+      wait "$client" 2>/dev/null
+      # The client may have created the container while it was being stopped.
+      docker rm --force "$name" >/dev/null 2>&1
+      return 1
+    fi
+    sleep 1
+  done
+  wait "$client"
 }
 
 load_settings
@@ -140,17 +194,24 @@ for file in "$ROOT"/*/compose.yml; do
   [ -f "$file" ] || continue
   project=${file%/compose.yml}
   project=${project##*/}
+  # The server's own directories are not projects.
+  case $project in traefik | backups) continue ;; esac
   (dump_project) || dump_failed "$project"
 done
 
-names=$(docker volume ls -q --filter label=fixwell.backup=true \
-  ${FIXWELL_BACKUP_VOLUME_FILTER:+--filter "$FIXWELL_BACKUP_VOLUME_FILTER"} | sort)
+# One "group|volume" line per labelled volume. The group is the volume's Compose
+# project; a volume without one is a group of its own.
+listing=$(docker volume ls --filter label=fixwell.backup=true \
+  ${FIXWELL_BACKUP_VOLUME_FILTER:+--filter "$FIXWELL_BACKUP_VOLUME_FILTER"} \
+  --format '{{.Label "com.docker.compose.project"}}|{{.Name}}')
+members=""
 mounts=()
-for name in $names; do
+while IFS='|' read -r group name; do
+  [ -n "$name" ] || continue
+  members+="${group:-volume:$name}|$name"$'\n'
   mounts+=(-v "$name:/data/$name:ro")
-  volumes=$((volumes + 1))
-done
-if [ "$volumes" = 0 ]; then
+done <<<"$listing"
+if [ -z "$members" ]; then
   echo "nothing to back up: no volume is labelled fixwell.backup=true" >&2
   exit 1
 fi
@@ -161,26 +222,30 @@ READ_ALL=(--cap-add DAC_READ_SEARCH)
 
 # A dump that wrote nothing and still exited 0 leaves its volume without data. A
 # dump that did not run at all (renamed service, moved Compose file) leaves the
-# previous one in place: a volume must also hold something written recently.
+# previous one in place: a volume must also hold something written recently. The
+# size is that of the file contents, which is what would be uploaded.
 # shellcheck disable=SC2016
 report=$(docker run --rm --network none --read-only --cap-drop ALL "${READ_ALL[@]}" \
-  --security-opt no-new-privileges "${mounts[@]}" -e MAX_AGE="$MAX_AGE" \
+  --security-opt no-new-privileges --label "fixwell.backup.run=$RUN" "${mounts[@]}" \
+  -e MAX_AGE="$MAX_AGE" -e MAX_MB="$MAX_VOLUME_MB" \
   --entrypoint sh "$RESTIC_IMAGE" -c '
+    set -o pipefail
     for dir in /data/*; do
+      size=$(find "$dir" -type f -exec stat -c %s {} + | awk -v max="$MAX_MB" \
+        "{ sum += \$1 } END { print (sum > max * 1048576) }") || exit 1
       any=$(find "$dir" -type f -size +0) || exit 1
       fresh=$(find "$dir" -type f -size +0 -mmin "-$MAX_AGE") || exit 1
+      [ "$size" = 0 ] || echo "large ${dir##*/}"
       if [ -z "$any" ]; then
         echo "empty ${dir##*/}"
       elif [ -z "$fresh" ]; then
         echo "stale ${dir##*/}"
       fi
     done')
-while read -r state name; do
-  case $state in
-    empty) problem "volume $name holds no data" ;;
-    stale) problem "volume $name holds no fresh data (nothing written in $MAX_AGE minutes)" ;;
-  esac
-done <<<"$report"
+
+reported() {
+  grep -qxF "$1 $2" <<<"$report"
+}
 
 # 10 is restic's "there is no repository". A wrong password or an unreachable
 # store must not lead to an init.
@@ -195,40 +260,98 @@ fi
 # Removes only stale locks, such as the one a killed run leaves behind.
 restic_run -- unlock
 
-# Retention and a default restore look at "nightly" only, so that a snapshot with
-# missing or old data never takes the place of a complete one.
-tag=nightly
-[ "$problems" = 0 ] || tag=partial
-status=0
-output=$(restic_run "${READ_ALL[@]}" "${mounts[@]}" -- \
-  backup --json --quiet --host fixwell --tag "$tag" /data) || status=$?
-summary=$(grep '"message_type":"summary"' <<<"$output") || summary=""
-id=$(field snapshot_id)
-snapshot=${id:0:8}
-files=$(field total_files_processed)
-bytes_added=$(field data_added_packed)
-[ "$status" = 0 ] || problem "restic backup exited with status $status"
-[ -n "$snapshot" ] || exit 1
-# restic can save a snapshot and still fail (status 3: files it could not read).
-# Changing a tag gives the snapshot a new id.
-if [ "$status" != 0 ] && [ "$tag" = nightly ]; then
-  tag=partial
-  if ! changed=$(restic_run -- tag --json --set partial "$id"); then
-    echo "snapshot $snapshot is incomplete but still tagged nightly" >&2
-    exit 1
-  fi
-  id=$(sed -n 's/.*"new_snapshot_id":"\([0-9a-f]*\)".*/\1/p' <<<"$changed")
-  snapshot=${id:0:8}
-fi
-echo "snapshot $snapshot ($tag): $volumes volume(s), $files file(s), $bytes_added bytes added"
+# Uploads the volumes of the group $1 as one snapshot and records the outcome.
+backup_group() {
+  local group=$1 key name tag status output summary id snapshot="" count=0 group_files=0 group_bytes=0
+  local member changed
+  local -a options=() paths=()
+  key=$(safe "$group")
+  bad=0
+  ! has_failed "$key" || bad=1
+  case $group in
+    volume:*) problem "volume ${group#volume:} belongs to no Compose project" ;;
+  esac
+  while IFS='|' read -r member name; do
+    [ "$member" = "$group" ] && [ -n "$name" ] || continue
+    ! reported empty "$name" || problem "volume $name holds no data"
+    ! reported stale "$name" || problem "volume $name holds no fresh data (nothing written in $MAX_AGE minutes)"
+    if reported large "$name"; then
+      problem "volume $name is larger than $MAX_VOLUME_MB MiB and was not uploaded"
+      continue
+    fi
+    options+=(-v "$name:/data/$name:ro")
+    paths+=("/data/$name")
+    count=$((count + 1))
+  done <<<"$members"
 
-# Nothing is pruned on the strength of an incomplete run.
-if [ "$problems" = 0 ]; then
-  restic_run -- forget --host fixwell --tag nightly \
-    --keep-daily 7 --keep-weekly 4 --keep-monthly 3 --prune
-else
-  echo "keeping every snapshot: this run was not complete" >&2
-fi
+  if [ "$count" -gt 0 ]; then
+    # Retention and a default restore look at "nightly" only, so that a snapshot
+    # with missing or old data never takes the place of a complete one.
+    tag=nightly
+    [ "$bad" = 0 ] || tag=partial
+    status=0
+    output=$(restic_run "${READ_ALL[@]}" "${options[@]}" -- \
+      backup --json --quiet --host fixwell --tag "project:$key" --tag "$tag" "${paths[@]}") || status=$?
+    summary=$(grep '"message_type":"summary"' <<<"$output") || summary=""
+    id=$(field snapshot_id)
+    snapshot=${id:0:8}
+    group_files=$(field total_files_processed)
+    group_bytes=$(field data_added_packed)
+    [ "$status" = 0 ] || problem "$key: restic backup exited with status $status"
+    [ -n "$snapshot" ] || problem "$key: no snapshot was saved"
+    # restic can save a snapshot and still fail (status 3: files it could not
+    # read). Changing a tag gives the snapshot a new id.
+    if [ -n "$snapshot" ] && [ "$status" != 0 ] && [ "$tag" = nightly ]; then
+      tag=partial
+      if changed=$(restic_run -- tag --json --remove nightly --add partial "$id"); then
+        id=$(sed -n 's/.*"new_snapshot_id":"\([0-9a-f]*\)".*/\1/p' <<<"$changed")
+        snapshot=${id:0:8}
+      else
+        problem "snapshot $snapshot is incomplete but still tagged nightly"
+      fi
+    fi
+    [ -z "$snapshot" ] ||
+      echo "$key: snapshot $snapshot ($tag): $count volume(s), ${group_files:-0} file(s), ${group_bytes:-0} bytes added"
+  fi
+
+  local outcome=ok
+  if [ "$bad" != 0 ]; then
+    outcome=failed
+    add_failed "$key"
+  fi
+  volumes=$((volumes + count))
+  files=$((files + ${group_files:-0}))
+  bytes_added=$((bytes_added + ${group_bytes:-0}))
+  projects+="${projects:+,}{\"project\":\"$key\",\"result\":\"$outcome\",\"snapshot\":\"$snapshot\""
+  projects+=",\"volumes\":$count,\"files\":${group_files:-0},\"bytes_added\":${group_bytes:-0}}"
+}
+
+groups=$(cut -d'|' -f1 <<<"$members" | sed '/^$/d' | sort -u)
+for group in $groups; do
+  backup_group "$group"
+done
+# A project whose dump failed before it ever had a volume.
+for name in ${failed_projects//,/ }; do
+  name=${name//\"/}
+  if ! grep -qF "\"project\":\"$name\"" <<<"$projects"; then
+    projects+="${projects:+,}{\"project\":\"$name\",\"result\":\"failed\",\"snapshot\":\"\",\"volumes\":0,\"files\":0,\"bytes_added\":0}"
+  fi
+done
+
+# Retention, project by project: a project that failed keeps every snapshot it
+# has, and does not hold back the others.
+forgotten=0
+for group in $groups; do
+  key=$(safe "$group")
+  if has_failed "$key"; then
+    echo "$key: keeping every snapshot: its backup was not complete" >&2
+    continue
+  fi
+  restic_run -- forget --host fixwell --tag "nightly,project:$key" --group-by host \
+    --keep-daily 7 --keep-weekly 4 --keep-monthly 3
+  forgotten=1
+done
+[ "$forgotten" = 0 ] || restic_run -- prune
 restic_run -- check
 
 [ "$problems" = 0 ] || exit 1

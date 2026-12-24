@@ -4,13 +4,23 @@ Description=Back up the labelled volumes of the Fixwell projects
 Requires=docker.service
 Wants=network-online.target
 After=docker.service network-online.target
+# A reset that is queued waits until the backup has finished, so that fixtures are
+# never backed up instead of the day's data: after a start with the server off
+# over night, both timers fire at once. Without the reset unit this does nothing.
+Before=fixwell-reset.service
 
 [Service]
 Type=oneshot
 Environment=HOME=/root
+# Marks the containers of this unit's runs, for ExecStopPost.
+Environment=FIXWELL_BACKUP_RUN=unit
+Environment=FIXWELL_BACKUP_DUMP_TIMEOUT_SECONDS={{ backups_dump_timeout_seconds }}
+Environment=FIXWELL_BACKUP_MAX_VOLUME_MB={{ backups_max_volume_mib }}
 ExecStart=/usr/local/sbin/fixwell-backup
 TimeoutStartSec={{ backups_timeout }}
 # Another run holds the lock: nothing was done and nothing is wrong.
 SuccessExitStatus=75
-# Stopping the command does not stop a dump container that ignores the signal.
-ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" != timeout ] || docker ps -q --filter label=com.docker.compose.service=backup --filter label=com.docker.compose.oneoff=True | xargs -r docker rm --force'
+# Stopping the command does not stop a container that ignores the signal. However
+# the run ended, stop what is left of it (restic then removes its repository lock)
+# and remove it, within TimeoutStopSec (90 seconds by default).
+ExecStopPost=-/bin/sh -c 'docker ps -q --filter label=fixwell.backup.run=unit | xargs -r docker stop -t 20; docker ps -aq --filter label=fixwell.backup.run=unit | xargs -r docker rm --force'

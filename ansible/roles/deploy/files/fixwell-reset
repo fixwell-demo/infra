@@ -39,7 +39,8 @@ reset_project() {
 for file in /opt/fixwell/*/compose.yml; do
 	dir=${file%/compose.yml}
 	project=${dir##*/}
-	if [ "$project" = traefik ]; then continue; fi
+	# The server's own directories are not projects.
+	case $project in traefik | backups) continue ;; esac
 
 	if [ -e "$dir/.deploying" ] && ! /usr/local/bin/fixwell-deploy --recover "$project"; then
 		echo "$project: an interrupted deploy could not be undone" >&2

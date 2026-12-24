@@ -77,6 +77,41 @@
           - verify_settings.stat.pw_name == 'root'
           - verify_settings.stat.gr_name == 'root'
 
+    - name: 28. Read the settings file of the configured server
+      ansible.builtin.stat:
+        path: /opt/fixwell/backups/.env
+        checksum_algorithm: sha1
+      register: verify_configured
+
+    # As a provisioning run from a machine that does not have the variables.
+    - name: 28. Apply the role with the five variables empty to a configured server
+      ansible.builtin.include_role:
+        name: backups
+      vars:
+        backups_s3_endpoint: ""
+        backups_s3_bucket: ""
+        backups_s3_access_key_id: ""
+        backups_s3_secret_access_key: ""
+        backups_restic_password: ""
+
+    - name: 28. Read the server after that # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl show fixwell-backup.timer -p UnitFileState -p ActiveState
+      register: verify_kept_timer
+      changed_when: false
+
+    - name: 28. Read the settings file after that
+      ansible.builtin.stat:
+        path: /opt/fixwell/backups/.env
+        checksum_algorithm: sha1
+      register: verify_kept
+
+    - name: 28. The working configuration was kept
+      ansible.builtin.assert:
+        that:
+          - verify_kept_timer.stdout_lines | sort == ['ActiveState=active', 'UnitFileState=enabled']
+          - verify_kept.stat.checksum == verify_configured.stat.checksum
+          - verify_kept.stat.mtime == verify_configured.stat.mtime
+
     - name: 28. Apply the role switched off by the caller
       ansible.builtin.include_role:
         name: backups
@@ -132,9 +167,24 @@
       register: verify_service
       changed_when: false
 
+    - name: 30. Leave a broken Compose file in a directory of the server
+      ansible.builtin.copy:
+        dest: /opt/fixwell/backups/compose.yml
+        content: "services: [\n"
+        mode: "0600"
+
     - name: 30. Run the backup unit # noqa: command-instead-of-module
       ansible.builtin.command: systemctl start fixwell-backup.service
       changed_when: true
+
+    - name: 30. Run the nightly reset # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl start fixwell-reset.service
+      changed_when: true
+
+    - name: 30. Remove the broken Compose file
+      ansible.builtin.file:
+        path: /opt/fixwell/backups/compose.yml
+        state: absent
 
     - name: 30. Read the run log
       ansible.builtin.command: tail -n 1 {{ verify_log }}
@@ -154,6 +204,9 @@
           - verify_line.result == 'ok'
           - verify_line.volumes == 1
           - verify_line.failed_projects == []
+          - verify_line.projects | map(attribute='project') | list == ['demo']
+          - verify_line.projects[0].result == 'ok'
+          - verify_line.projects[0].snapshot | length == 8
           - verify_dumped.stdout | length == 36
 
     - name: 31. Lose the dump and restore it into a new volume
@@ -281,7 +334,7 @@
         set -e
         : > {{ verify_dump }}/hang
         mkdir -p /etc/systemd/system/fixwell-backup.service.d
-        printf '[Service]\nTimeoutStartSec=20s\nTimeoutStopSec=10s\n' \
+        printf '[Service]\nTimeoutStartSec=20s\nTimeoutStopSec=30s\n' \
           > /etc/systemd/system/fixwell-backup.service.d/verify.conf
         systemctl daemon-reload
       changed_when: true
@@ -311,11 +364,127 @@
           - verify_hung.rc != 0
           - verify_after_hang.stdout_lines == ['Result=timeout', '0']
 
-    - name: 37. A run after all of this is complete again # noqa: command-instead-of-module
+    # The gate holds both jobs back until both are queued, the reset first, as two
+    # missed timers do at a start of the server.
+    - name: 38. Queue the reset and then the backup
+      ansible.builtin.shell: |
+        set -eo pipefail
+        : > {{ verify_dump }}/slow
+        printf '[Service]\nType=oneshot\nExecStart=/bin/sleep 5\n' > /etc/systemd/system/verify-gate.service
+        for unit in fixwell-backup fixwell-reset; do
+          mkdir -p "/etc/systemd/system/$unit.service.d"
+          printf '[Unit]\nWants=verify-gate.service\nAfter=verify-gate.service\n' \
+            > "/etc/systemd/system/$unit.service.d/verify.conf"
+        done
+        systemctl daemon-reload
+        systemctl start --no-block fixwell-reset.service
+        systemctl start --no-block fixwell-backup.service
+        while systemctl list-jobs --no-legend | grep -q fixwell; do sleep 1; done
+        for property in Result ExecMainStartTimestampMonotonic ExecMainExitTimestampMonotonic; do
+          systemctl show fixwell-backup.service -p "$property" --value
+        done
+        systemctl show fixwell-reset.service -p Result --value
+        systemctl show fixwell-reset.service -p ExecMainStartTimestampMonotonic --value
+        rm -r /etc/systemd/system/fixwell-backup.service.d /etc/systemd/system/fixwell-reset.service.d \
+          /etc/systemd/system/verify-gate.service {{ verify_dump }}/slow
+        systemctl daemon-reload
+      args:
+        executable: /bin/bash
+      register: verify_order
+      changed_when: true
+
+    - name: 38. The reset ran after the backup had finished
+      vars:
+        verify_backup_start: "{{ verify_order.stdout_lines[1] | int }}"
+        verify_backup_end: "{{ verify_order.stdout_lines[2] | int }}"
+        verify_reset_start: "{{ verify_order.stdout_lines[4] | int }}"
+      ansible.builtin.assert:
+        that:
+          - verify_order.stdout_lines[0] == 'success'
+          - verify_order.stdout_lines[3] == 'success'
+          - verify_backup_end | int - verify_backup_start | int > 10000000
+          - verify_reset_start | int >= verify_backup_end | int
+
+    - name: 39. Stop the unit during a dump
+      ansible.builtin.shell: |
+        set -eo pipefail
+        : > {{ verify_dump }}/hang
+        mkdir -p /etc/systemd/system/fixwell-backup.service.d
+        printf '[Service]\nTimeoutStopSec=30s\n' > /etc/systemd/system/fixwell-backup.service.d/verify.conf
+        systemctl daemon-reload
+        systemctl start --no-block fixwell-backup.service
+        for attempt in $(seq 60); do
+          [ -n "$(docker ps -q --filter label=com.docker.compose.service=backup)" ] && break
+          sleep 1
+        done
+        docker ps -q --filter label=fixwell.backup.run=unit | wc -l
+        systemctl stop fixwell-backup.service
+        docker ps -aq --filter label=fixwell.backup.run | wc -l
+        docker ps -aq --filter label=com.docker.compose.oneoff=True | wc -l
+        rm {{ verify_dump }}/hang
+        systemctl reset-failed fixwell-backup.service 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      register: verify_stopped_dump
+      changed_when: true
+
+    - name: 39. No container of the stopped dump is left
+      ansible.builtin.assert:
+        that: verify_stopped_dump.stdout_lines == ['1', '0', '0']
+
+    # Stands in for an upload that hangs: the restic container of `backup` runs a
+    # loop that ignores the signal instead.
+    - name: 40. Wrap docker so that the upload hangs
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/docker
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          if [[ " $* " == *" backup --json "* ]]; then
+            args=()
+            for arg; do
+              if [[ $arg == restic/restic* ]]; then
+                args+=(--entrypoint sh "$arg" -c 'trap "" TERM; while :; do sleep 1; done')
+                break
+              fi
+              args+=("$arg")
+            done
+            exec /usr/bin/docker "${args[@]}"
+          fi
+          exec /usr/bin/docker "$@"
+
+    - name: 40. Stop the unit during an upload
+      ansible.builtin.shell: |
+        set -eo pipefail
+        uploading() {
+          docker ps --no-trunc --filter label=fixwell.backup.run=unit --format '{% raw %}{{ .Command }}{% endraw %}' |
+            grep -c trap || true
+        }
+        systemctl start --no-block fixwell-backup.service
+        for attempt in $(seq 90); do
+          [ "$(uploading)" = 1 ] && break
+          sleep 1
+        done
+        uploading
+        systemctl stop fixwell-backup.service
+        docker ps -aq --filter label=fixwell.backup.run | wc -l
+        rm -r /usr/local/sbin/docker /etc/systemd/system/fixwell-backup.service.d
+        systemctl daemon-reload
+        systemctl reset-failed fixwell-backup.service 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      register: verify_stopped_upload
+      changed_when: true
+
+    - name: 40. No container of the stopped upload is left
+      ansible.builtin.assert:
+        that: verify_stopped_upload.stdout_lines == ['1', '0']
+
+    - name: 41. A run after all of this is complete again # noqa: command-instead-of-module
       ansible.builtin.command: systemctl start fixwell-backup.service
       changed_when: true
 
-    - name: 37. Read the journal of the unit and the running service
+    - name: 41. Read the journal of the unit and the running service
       ansible.builtin.shell: |
         set -e
         docker inspect demo-demo-1 --format '{% raw %}{{ .Id }}{% endraw %}'
@@ -323,7 +492,7 @@
       register: verify_journal
       changed_when: false
 
-    - name: 37. The journal shows the runs and none of the credentials
+    - name: 41. The journal shows the runs and none of the credentials
       ansible.builtin.assert:
         that:
           # The backups left the deployed service alone.
@@ -335,7 +504,7 @@
           - backups_restic_password not in verify_journal.stdout
         fail_msg: The journal of fixwell-backup.service holds a credential or lacks the runs.
 
-    - name: 37. Remove the S3 server, the restored volume and the key
+    - name: 41. Remove the S3 server, the restored volume and the key
       ansible.builtin.shell: |
         set -e
         docker rm --force --volumes verify-s3
