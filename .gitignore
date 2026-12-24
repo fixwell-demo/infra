@@ -1,0 +1,29 @@
+# Local notes: never public
+*.local.md
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!example.tfvars
+crash.log
+
+# Ansible
+*.retry
+inventory/hosts.ini
+vault-password*

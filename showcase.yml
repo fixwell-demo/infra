@@ -1,0 +1,43 @@
+# Read by the hub: one entry per feature this project demonstrates.
+project: infra
+entries:
+  - skill: terraform-iac
+    title: Server, firewall and DNS as Terraform code
+    status: planned
+    url:
+    try:
+    source:
+    tests:
+    runs:
+  - skill: ansible-hardening
+    title: Server hardening and Docker with Ansible
+    status: planned
+    url:
+    try:
+    source:
+    tests:
+    runs:
+  - skill: cloudflare-dns-waf
+    title: Cloudflare DNS, proxy and WAF rules as code
+    status: planned
+    url:
+    try:
+    source:
+    tests:
+    runs:
+  - skill: traefik-tls
+    title: Traefik reverse proxy with automatic TLS and security headers
+    status: planned
+    url:
+    try:
+    source:
+    tests:
+    runs:
+  - skill: backup-restore
+    title: Nightly encrypted backups with a tested restore
+    status: planned
+    url:
+    try:
+    source:
+    tests:
+    runs:
