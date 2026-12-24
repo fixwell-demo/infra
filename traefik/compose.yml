@@ -1,0 +1,77 @@
+# Edge proxy. Combine with compose.prod.yml (server) or compose.local.yml (laptop, CI).
+services:
+  # Traefik runs as a non-root user; a new named volume belongs to root.
+  acme-init:
+    image: traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
+    entrypoint: ["chown", "65532:65532", "/acme"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - acme:/acme
+
+  socket-proxy:
+    image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
+    command:
+      - -loglevel=info
+      - -listenip=0.0.0.0
+      - -allowfrom=traefik
+      # Only the read calls of the Traefik Docker provider; every other method and path is refused.
+      - -allowGET=/(v1\.[0-9]{1,2}/)?(_ping|version|events|containers/json|containers/[a-zA-Z0-9_.-]+/json)
+      - -allowHEAD=/_ping
+      - -allowhealthcheck
+      - -watchdoginterval=300
+      - -stoponwatchdog
+    # The group must be the one that owns /var/run/docker.sock on the host.
+    user: "65534:${DOCKER_GID:-0}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    networks: [socket]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      test: ["CMD", "./healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  traefik:
+    image: traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    depends_on:
+      acme-init:
+        condition: service_completed_successfully
+      socket-proxy:
+        condition: service_healthy
+    networks: [edge, socket]
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "127.0.0.1:${ADMIN_PORT:-8080}:8080"
+    volumes:
+      - ./traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./dynamic:/etc/traefik/dynamic/shared:ro
+      - acme:/acme
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+networks:
+  edge:
+    external: true
+    name: edge
+  socket:
+    internal: true
+
+volumes:
+  acme:

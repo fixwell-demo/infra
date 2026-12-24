@@ -30,8 +30,8 @@ entries:
     status: planned
     url:
     try:
-    source:
-    tests:
+    source: traefik/
+    tests: traefik/tests/headers.sh
     runs:
   - skill: backup-restore
     title: Nightly encrypted backups with a tested restore

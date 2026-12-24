@@ -10,7 +10,8 @@ data is made up.
 ## What it covers
 
 The project is being built in steps. In place today: the repository layout, the
-checks and CI. The table under "Demonstrated features" shows what works.
+checks, CI, and the Traefik stack with its tests (run locally, not deployed yet).
+The table under "Demonstrated features" shows what works.
 
 The full scope:
 
@@ -39,6 +40,7 @@ its source and tests are.
 |---|---|
 | `terraform/` | Provider configuration and version lock |
 | `ansible/` | Playbook and example inventory |
+| `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
 | `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
 | `Makefile` | Entry point for every check, used locally and in CI |
 | `.github/` | CI workflow and Dependabot settings |
@@ -55,6 +57,14 @@ It checks Terraform formatting, validates and lints the Terraform code, lints th
 Ansible code, scans for insecure configuration and committed secrets, and audits
 the Python dependencies. It needs no credentials. `make` on its own lists the
 single targets.
+
+```sh
+make test
+```
+
+starts the Traefik stack on local ports with a sample service behind it and checks
+the redirect to HTTPS, the no-index and security headers, the rate limit, and that
+the dashboard and the Docker socket are not exposed. It removes the stack afterwards.
 
 ## Configuration
 

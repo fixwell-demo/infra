@@ -1,0 +1,27 @@
+# Laptop and CI additions: high ports and a sample service.
+name: fixwell-edge-local
+
+services:
+  traefik:
+    ports: !override
+      - "127.0.0.1:18080:80"
+      - "127.0.0.1:18443:443"
+      - "127.0.0.1:18081:8080"
+
+  # These labels are what a project needs to be published.
+  whoami:
+    image: traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["--port=8000"]
+    networks: [edge]
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.whoami.rule=Host(`whoami.localhost`)
+      - traefik.http.routers.whoami.entrypoints=websecure
+      - traefik.http.routers.whoami.tls=true
+      # Only for services that set no Content-Security-Policy themselves.
+      - traefik.http.routers.whoami.middlewares=csp-baseline@file
+      - traefik.http.services.whoami.loadbalancer.server.port=8000
