@@ -3,17 +3,26 @@ project: infra
 entries:
   - skill: terraform-iac
     title: Server, firewall and DNS as Terraform code
-    status: planned
-    url:
-    try:
+    status: live
+    url: https://whoami.fixwelldemo.com/
+    try: >-
+      Open the page. Its name resolves through a proxied Cloudflare record and reaches a
+      Hetzner server whose firewall lets only Cloudflare in on ports 80 and 443; the
+      server, the firewall and the records are created by the code in terraform/. To run
+      its tests, clone the repository and run `make tftest`.
     source: terraform/
     tests: terraform/tests/
     runs:
   - skill: ansible-hardening
     title: Server hardening and Docker with Ansible
-    status: planned
-    url:
-    try:
+    status: live
+    url: https://whoami.fixwelldemo.com/
+    try: >-
+      The page is served from a server configured only by these roles: key-only SSH,
+      firewall, fail2ban, unattended upgrades, Docker, and a deploy key per project that
+      can run one script. The same roles are applied to a throwaway machine and verified
+      on every pull request: open the latest `molecule` job under the repository's
+      Actions tab.
     source: ansible/roles/
     tests: ansible/molecule/default/verify.yml
     runs:

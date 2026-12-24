@@ -9,9 +9,12 @@ data is made up.
 
 ## What it covers
 
-The project is being built in steps. In place today: the repository layout, the
-checks, CI, and the Traefik stack with its tests (run locally, not deployed yet).
-The table under "Demonstrated features" shows what works.
+The server is running: it is created by the Terraform code, configured by the
+Ansible roles, and serves <https://whoami.fixwelldemo.com/> through Traefik and
+Cloudflare. That page is deployed the way every project is, as described in
+[docs/deploying-a-project.md](docs/deploying-a-project.md). The table under
+"Demonstrated features" shows what is live; the backups are tested but not yet
+installed on the server.
 
 The full scope:
 
@@ -25,8 +28,8 @@ The full scope:
 
 | Feature | Status |
 |---|---|
-| Server, firewall and DNS as Terraform code | planned |
-| Server hardening and Docker with Ansible | planned |
+| Server, firewall and DNS as Terraform code | live |
+| Server hardening and Docker with Ansible | live |
 | Cloudflare DNS, proxy and WAF rules as code | planned |
 | Traefik reverse proxy with automatic TLS and security headers | planned |
 | Nightly encrypted backups with a tested restore | planned |
@@ -38,7 +41,7 @@ its source and tests are.
 
 | Path | Contents |
 |---|---|
-| `terraform/` | Server, firewall and DNS records, with tests (not applied yet) |
+| `terraform/` | Server, firewall and DNS records, with tests |
 | `ansible/` | Playbook, roles (base, docker, traefik, deploy), Molecule test and example inventory |
 | `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
 | `docs/` | [How a project is deployed onto the server](docs/deploying-a-project.md) |
