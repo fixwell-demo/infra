@@ -46,6 +46,7 @@ rejects() {
 }
 
 accepts "accepts a web service with a database" fixtures/accept.yml
+accepts "accepts a project that opts into backups" fixtures/accept-backup.yml
 accepts "accepts the example project" ../../../../examples/whoami/deploy/compose.yml whoami whoami.fixwelldemo.com
 
 rejects privileged "service web: privileged is not allowed"
@@ -80,8 +81,18 @@ expect 64 "$usage" "rejects an empty sha" fixtures/accept.yml demo ""
 expect 64 "$usage" "rejects a third argument" fixtures/accept.yml demo "$sha" extra
 expect 64 "unknown project" "rejects an unknown project" fixtures/accept.yml nosuchproject "$sha"
 
+for name in traefik backups; do
+	reserved="the name $name is reserved for the server"
+	expect 64 "$reserved" "rejects a deploy of $name" fixtures/accept.yml "$name" "$sha"
+	expect 64 "$reserved" "rejects a check of $name" fixtures/accept.yml --check "$name"
+	expect 64 "$reserved" "rejects a recovery of $name" fixtures/accept.yml --recover "$name"
+done
+
+rejects volume-two-labelled "only one volume may carry the label fixwell.backup=true"
 rejects hidden-profile "service tool: privileged is not allowed"
-rejects volume-bind-driver "volume data: drivers, options and labels are not allowed"
+rejects volume-bind-driver "volume data: drivers and options are not allowed"
+rejects volume-label "volume dump: the only label allowed is fixwell.backup=true"
+rejects volume-label-value "volume dump: the only label allowed is fixwell.backup=true"
 rejects volume-foreign-name "volume data: a custom name is not allowed"
 rejects network-foreign-name "network internal: a custom name is not allowed"
 rejects build 'service web: the key "build" is not allowed'

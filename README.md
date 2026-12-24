@@ -13,8 +13,8 @@ The server is running: it is created by the Terraform code, configured by the
 Ansible roles, and serves <https://whoami.fixwelldemo.com/> through Traefik and
 Cloudflare. That page is deployed the way every project is, as described in
 [docs/deploying-a-project.md](docs/deploying-a-project.md). The table under
-"Demonstrated features" shows what is live; the backups are tested but not yet
-installed on the server.
+"Demonstrated features" shows what is live; the backups are tested, but switched
+off until their object store is configured.
 
 The full scope:
 
@@ -42,10 +42,10 @@ its source and tests are.
 | Path | Contents |
 |---|---|
 | `terraform/` | Server, firewall and DNS records, with tests |
-| `ansible/` | Playbook, roles (base, docker, traefik, deploy), Molecule test and example inventory |
+| `ansible/` | Playbook, roles (base, docker, traefik, deploy, backups), Molecule test and example inventory |
 | `traefik/` | Reverse proxy stack, its middlewares and the header test ([details](traefik/README.md)) |
 | `docs/` | [How a project is deployed onto the server](docs/deploying-a-project.md) |
-| `backups/` | Nightly backup and restore scripts with a restore test, not installed yet ([details](backups/README.md)) |
+| `backups/` | Nightly backup and restore scripts with a restore test ([details](backups/README.md)), installed by the [`backups` role](ansible/roles/backups/README.md) |
 | `examples/whoami/` | The smallest project that can be deployed, registered as `whoami` |
 | `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
 | `Makefile` | Entry point for every check, used locally and in CI |
@@ -82,7 +82,8 @@ to a local S3 server, destroys it, restores it and compares the rows.
 throwaway Ubuntu 24.04 container (privileged, with systemd and its own Docker),
 applies them again to prove nothing changes, and checks SSH, the firewall,
 fail2ban, Docker and Traefik inside it. It then deploys a sample project over SSH,
-breaks it on purpose to check the rollback, and runs the nightly reset.
+breaks it on purpose to check the rollback, and runs the nightly reset. Last it
+backs that project up to an S3 server inside the container and restores it.
 
 ## Provisioning
 

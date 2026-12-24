@@ -260,3 +260,6 @@
 
 - name: Verify the deploy entry point
   ansible.builtin.import_playbook: verify_deploy.yml
+
+- name: Verify the nightly backup
+  ansible.builtin.import_playbook: verify_backups.yml

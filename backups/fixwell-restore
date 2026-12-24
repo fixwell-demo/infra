@@ -3,8 +3,8 @@
 #
 #   fixwell-restore <volume> [--snapshot <id>] [--into <new-volume>]
 #
-# Without --snapshot it takes the latest complete ("nightly") snapshot; an id may
-# also name a "partial" one. It never writes into a volume that already exists.
+# Without --snapshot it takes the latest complete ("nightly") snapshot that holds
+# the volume; an id may also name a "partial" one. It never writes into a volume that already exists.
 # Settings as in fixwell-backup.
 set -euo pipefail
 
@@ -48,8 +48,10 @@ load_settings
 RESTIC_IMAGE=$(restic_image)
 
 # Including a path that is not there restores nothing and succeeds, so look first.
-# The host and tag filters apply to "latest" only.
-listing=$(restic_run -- ls --json --host fixwell --tag nightly "$snapshot" "/data/$volume")
+# The host, tag and path filters apply to "latest" only. Every project has
+# snapshots of its own, so the path is what picks the right one.
+listing=$(restic_run -- ls --json --host fixwell --tag nightly --path "/data/$volume" \
+  "$snapshot" "/data/$volume") || fail "snapshot $snapshot has no volume $volume"
 grep -qF "\"path\":\"/data/$volume\"" <<<"$listing" ||
   fail "snapshot $snapshot has no volume $volume"
 # Restore the snapshot that was looked at, even if a newer one appears meanwhile.

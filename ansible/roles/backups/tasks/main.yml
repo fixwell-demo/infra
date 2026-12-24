@@ -1,0 +1,132 @@
+---
+- name: Look for the settings already on the server
+  ansible.builtin.stat:
+    path: "{{ fixwell_root }}/backups/.env"
+  register: backups_settings
+
+# configure: write the settings and run the timer. keep: this machine lacks a
+# setting but the server has some, so neither the file nor the timer is touched.
+# Neither: the timer is off.
+- name: Decide what to do with the nightly run
+  ansible.builtin.set_fact:
+    backups_configure: "{{ backups_enabled | bool and backups_missing_variables | length == 0 }}"
+    backups_keep: >-
+      {{ backups_enabled | bool and backups_missing_variables | length > 0 and backups_settings.stat.exists }}
+
+# The settings file holds one value a line.
+- name: Require values of one line
+  ansible.builtin.assert:
+    that:
+      - "'\n' not in backups_s3_endpoint ~ backups_s3_bucket ~ backups_s3_access_key_id"
+      - "'\n' not in backups_s3_secret_access_key ~ backups_restic_password"
+    fail_msg: A backup setting holds a line break.
+    quiet: true
+  when: backups_configure | bool
+  no_log: true
+
+- name: Create the directory of the backup scripts
+  ansible.builtin.file:
+    path: "{{ backups_lib_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# The scripts read the other two files from their own directory.
+- name: Install the backup scripts
+  ansible.builtin.copy:
+    src: "{{ backups_source_dir }}/{{ item.name }}"
+    dest: "{{ backups_lib_dir }}/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {name: fixwell-backup, mode: "0755"}
+    - {name: fixwell-restore, mode: "0755"}
+    - {name: common.sh, mode: "0644"}
+    - {name: compose.restic.yml, mode: "0644"}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Make the two commands runnable by name
+  ansible.builtin.copy:
+    dest: "/usr/local/sbin/{{ item }}"
+    content: |
+      #!/bin/sh
+      # Managed by Ansible.
+      exec {{ backups_lib_dir }}/{{ item }} "$@"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - fixwell-backup
+    - fixwell-restore
+
+- name: Create the directory of the settings
+  ansible.builtin.file:
+    path: "{{ fixwell_root }}/backups"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Create the directory of the run log
+  ansible.builtin.file:
+    path: /var/lib/fixwell
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the settings of the object store
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ fixwell_root }}/backups/.env"
+    owner: root
+    group: root
+    mode: "0600"
+  when: backups_configure | bool
+  no_log: true
+  diff: false
+
+- name: Install the units of the nightly backup
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - fixwell-backup.service
+    - fixwell-backup.timer
+  register: backups_units
+
+- name: Read the changed units # noqa: no-handler
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: backups_units is changed
+
+# A settings file written earlier stays, so that a restore by hand still works.
+- name: Switch the nightly backup timer on or off
+  ansible.builtin.systemd_service:
+    name: fixwell-backup.timer
+    enabled: "{{ backups_configure | bool }}"
+    state: >-
+      {{ ('restarted' if backups_units is changed else 'started') if backups_configure | bool else 'stopped' }}
+  when: not backups_keep | bool
+
+- name: Say that the existing configuration was kept
+  ansible.builtin.debug:
+    msg: >-
+      Not set in the environment of this machine: {{ backups_missing_variables | join(', ') }}.
+      The existing configuration was kept: the settings file and the timer on the server
+      were left as they are.
+  when: backups_keep | bool
+
+- name: Say that backups are switched off
+  ansible.builtin.debug:
+    msg: >-
+      Backups are installed but switched off: the nightly timer is disabled.
+      {{ 'backups_enabled is false.' if not backups_enabled | bool else
+         'Set ' ~ backups_missing_variables | join(', ') ~ ' in the environment of the machine that runs Ansible.' }}
+  when: not backups_configure | bool and not backups_keep | bool

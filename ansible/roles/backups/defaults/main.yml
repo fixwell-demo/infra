@@ -1,0 +1,32 @@
+---
+backups_source_dir: "{{ role_path }}/../../../backups"
+backups_lib_dir: /usr/local/lib/fixwell-backup
+# Daily, UTC; before the nightly reset of the projects.
+backups_time: "02:30"
+# A dump or an upload that hangs is stopped after this long.
+backups_timeout: 1h
+# Longest dump of one project. A deploy waits 300 seconds for the project's lock,
+# which the backup holds while it dumps: keep this well below that.
+backups_dump_timeout_seconds: 240
+# A larger volume is not uploaded, and fails its project.
+backups_max_volume_mib: 1024
+
+# Read from the environment of the machine that runs Ansible.
+backups_s3_endpoint: "{{ lookup('ansible.builtin.env', 'BACKUP_S3_ENDPOINT') }}"
+backups_s3_bucket: "{{ lookup('ansible.builtin.env', 'BACKUP_S3_BUCKET') }}"
+backups_s3_access_key_id: "{{ lookup('ansible.builtin.env', 'BACKUP_S3_ACCESS_KEY_ID') }}"
+backups_s3_secret_access_key: "{{ lookup('ansible.builtin.env', 'BACKUP_S3_SECRET_ACCESS_KEY') }}"
+backups_restic_password: "{{ lookup('ansible.builtin.env', 'RESTIC_PASSWORD') }}"
+
+# Names only: it is printed.
+backups_missing_variables: >-
+  {{ {'BACKUP_S3_ENDPOINT': backups_s3_endpoint,
+      'BACKUP_S3_BUCKET': backups_s3_bucket,
+      'BACKUP_S3_ACCESS_KEY_ID': backups_s3_access_key_id,
+      'BACKUP_S3_SECRET_ACCESS_KEY': backups_s3_secret_access_key,
+      'RESTIC_PASSWORD': backups_restic_password}
+     | dict2items | selectattr('value', 'eq', '') | map(attribute='key') | list }}
+# false switches the nightly run off. While a setting above is empty, nothing on
+# the server is changed if it already has a settings file, and the timer is off if
+# it has none.
+backups_enabled: true

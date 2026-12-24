@@ -72,3 +72,5 @@ volumes:
   dump:
     labels:
       fixwell.backup: "true"
+      # Keeps the test's run to its own volumes.
+      fixwell.test: fixwell-backup-test

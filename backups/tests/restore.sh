@@ -11,6 +11,7 @@ BACKUPS=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 
 PROJECT=fixwell-backup-test
 OTHER=$PROJECT-other
+BIG=$PROJECT-big
 DUMP=${PROJECT}_dump
 PGDATA=${PROJECT}_pgdata
 EMPTY=${PROJECT}_empty
@@ -26,7 +27,8 @@ fi
 
 TMP=$(mktemp -d) || exit 1
 ROOT=$TMP/root
-STACK=$ROOT/demo/compose.yml
+# A project's directory is named as its Compose project, as on the server.
+STACK=$ROOT/$PROJECT/compose.yml
 LOG=$TMP/log/backup-runs.jsonl
 LOCK=$TMP/log/backup.lock
 HOLDER=""
@@ -62,11 +64,12 @@ unset RESTIC_REPOSITORY RESTIC_PASSWORD RESTIC_COMPRESSION AWS_ACCESS_KEY_ID AWS
 
 PASSWORD=$(secret)
 S3_KEY=$(secret)
-mkdir -p "$ROOT/demo" "$ROOT/other" "$ROOT/backups" "$TMP/no-projects" "$TMP/shim" || exit 1
+mkdir -p "$ROOT/$PROJECT" "$ROOT/$OTHER" "$ROOT/plain" "$ROOT/backups" "$ROOT/traefik" \
+  "$TMP/no-projects" "$TMP/shim" || exit 1
 cp "$BACKUPS/tests/compose.yml" "$STACK" || exit 1
 # A Compose file without a dump service, here the one that pins restic under the
 # most confusing name it could get, must be passed over.
-cp "$BACKUPS/compose.restic.yml" "$ROOT/backups/compose.yml" || exit 1
+cp "$BACKUPS/compose.restic.yml" "$ROOT/plain/compose.yml" || exit 1
 # Stands in for docker to make `restic backup` report unreadable files (status 3)
 # after it has saved the snapshot.
 FIXWELL_TEST_DOCKER=$(command -v docker) || exit 1
@@ -81,7 +84,7 @@ SHIM
 chmod +x "$TMP/shim/docker" || exit 1
 (
   umask 077
-  printf 'PG_PASSWORD=%s\nS3_ACCESS_KEY=fixwell-test\nS3_SECRET_KEY=%s\n' "$(secret)" "$S3_KEY" >"$ROOT/demo/.env"
+  printf 'PG_PASSWORD=%s\nS3_ACCESS_KEY=fixwell-test\nS3_SECRET_KEY=%s\n' "$(secret)" "$S3_KEY" >"$ROOT/$PROJECT/.env"
   # Compression off: a string missing from the object store is then hidden by
   # encryption, not merely by zstd.
   cat >"$ENV_FILE" <<SETTINGS
@@ -92,18 +95,31 @@ AWS_ACCESS_KEY_ID=fixwell-test
 AWS_SECRET_ACCESS_KEY=$S3_KEY
 SETTINGS
 )
-PG_PASSWORD=$(sed -n 's/^PG_PASSWORD=//p' "$ROOT/demo/.env")
+PG_PASSWORD=$(sed -n 's/^PG_PASSWORD=//p' "$ROOT/$PROJECT/.env")
 
 # A second project, sorted after the first, to see that the run goes on past a failure.
 image=$(compose config --images | grep -m 1 '^postgres:')
-cat >"$ROOT/other/compose.yml" <<OTHER_STACK
+cat >"$ROOT/$OTHER/compose.yml" <<OTHER_STACK
 name: $OTHER
 services:
   backup:
     image: $image
     network_mode: none
-    command: [echo, other-project-dumped]
+    environment:
+      STATUS: \${FIXWELL_TEST_OTHER_STATUS:-0}
+    command: [sh, -c, 'echo other-project-dumped; exit \$\$STATUS']
 OTHER_STACK
+# The server's own directories: nothing in them may be run.
+for name in backups traefik; do
+  cat >"$ROOT/$name/compose.yml" <<RESERVED_STACK
+name: $PROJECT-reserved
+services:
+  backup:
+    image: $image
+    network_mode: none
+    command: [echo, reserved-directory-ran]
+RESERVED_STACK
+done
 
 compose up -d --wait --wait-timeout 180 s3 postgres >"$TMP/up.log" 2>&1 || cat "$TMP/up.log" >&2
 S3_ID=$(compose ps -q s3)
@@ -117,8 +133,10 @@ export FIXWELL_BACKUP_ENV=$ENV_FILE
 export FIXWELL_ROOT=$ROOT
 export FIXWELL_BACKUP_LOG=$LOG
 export FIXWELL_BACKUP_DOCKER_ARGS=$NETNS
+# The server's default is a directory that only root can create.
+export FIXWELL_BACKUP_PROJECT_LOCK_DIR=$TMP/locks
 # Volumes that other stacks on this machine have labelled stay out of the test.
-export FIXWELL_BACKUP_VOLUME_FILTER=label=com.docker.compose.project=$PROJECT
+export FIXWELL_BACKUP_VOLUME_FILTER=label=fixwell.test=$PROJECT
 
 # Runs a backup script, keeping its output for the assertions and for the report.
 script() {
@@ -172,12 +190,27 @@ last_log() {
   tail -n 1 "$LOG"
 }
 
+# The log line without the per-project part.
+log_totals() {
+  last_log | sed 's/,"projects":.*//'
+}
+
 log_number() {
-  last_log | sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p"
+  log_totals | sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p"
 }
 
 log_string() {
-  last_log | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"
+  log_totals | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"
+}
+
+# project_field <project> <field>: from that project's object in the last line.
+project_field() {
+  last_log | grep -o "{\"project\":\"$1\",[^}]*}" |
+    sed -n "s/.*\"$2\":\"\{0,1\}\([^\",}]*\).*/\1/p"
+}
+
+only_failed() {
+  grep -q "\"failed_projects\":\[\"$1\"\]" <<<"$(last_log)"
 }
 
 snapshot_ids() {
@@ -193,9 +226,12 @@ log_lines() {
   wc -l <"$LOG" | tr -d ' '
 }
 
+# labelled_volume <name> [<compose project, or - for none>]
 labelled_volume() {
-  docker volume create --label fixwell.backup=true \
-    --label "com.docker.compose.project=$PROJECT" "$1" >/dev/null
+  local -a owner=()
+  [ "${2:-}" = - ] || owner=(--label "com.docker.compose.project=${2:-$PROJECT}")
+  docker volume create --label fixwell.backup=true --label "fixwell.test=$PROJECT" \
+    ${owner[@]+"${owner[@]}"} "$1" >/dev/null
 }
 
 volume_exists() {
@@ -237,11 +273,13 @@ backup_succeeds() {
   compose run --rm -T backup bash -c 'head -c 4194304 /dev/urandom >/dump/job-photos.bin' \
     </dev/null >"$TMP/last" 2>&1 || return 1
   script fixwell-backup || return 1
-  ! grep -Eq '(dumping|dump failed:) backups' "$TMP/last" || return 1
+  ! grep -Eq '(dumping|dump failed:) (plain|backups|traefik)' "$TMP/last" || return 1
+  ! grep -q 'reserved-directory-ran' "$TMP/last" || return 1
   [ "$(log_lines)" = 1 ] || return 1
   [ "$(log_string result)" = ok ] && [ "$(log_number volumes)" = 1 ] || return 1
   [ "$(log_number files)" -gt 0 ] || return 1
-  FIRST_SNAPSHOT=$(log_string snapshot)
+  [ "$(project_field "$PROJECT" result)" = ok ] && [ "$(project_field "$PROJECT" volumes)" = 1 ] || return 1
+  FIRST_SNAPSHOT=$(project_field "$PROJECT" snapshot)
   FIRST_BYTES=$(log_number bytes_added)
   MANIFEST=$(manifest "$DUMP") || return 1
   [ -n "$FIRST_SNAPSHOT" ] && BACKED_UP=1
@@ -322,7 +360,7 @@ second_backup_incremental() {
   compose run --rm -T -v "$RESTORED:/restored:ro" backup cp -p /restored/job-photos.bin /dump/ \
     </dev/null >"$TMP/last" 2>&1 || return 1
   script fixwell-backup || return 1
-  snapshot=$(log_string snapshot)
+  snapshot=$(project_field "$PROJECT" snapshot)
   bytes=$(log_number bytes_added)
   [ -n "$snapshot" ] && [ "$snapshot" != "$FIRST_SNAPSHOT" ] || return 1
   echo "     bytes added: first $FIRST_BYTES, second $bytes"
@@ -333,23 +371,28 @@ second_backup_incremental() {
   restic check >"$TMP/last" 2>&1
 }
 
+# An old snapshot of a project's volume: plant <project> <volume> <time>
+plant() {
+  RESTIC_DOCKER_ARGS="--tmpfs /data/$2" restic backup --host fixwell --tag "project:$1" \
+    --tag nightly --time "$3" "/data/$2" >"$TMP/last" 2>&1
+}
+
 retention_applied() {
   local month dry count before
   [ "$BACKED_UP" = 1 ] || return 1
   before=$(snapshot_ids | wc -l | tr -d ' ') || return 1
   # Old snapshots: one a month through 2025 and a second one on the last of those days.
   for month in 01 02 03 04 05 06 07 08 09 10 11 12 12; do
-    RESTIC_DOCKER_ARGS="--tmpfs /data" restic backup --host fixwell --tag nightly \
-      --time "2025-$month-01 03:00:00" /data >"$TMP/last" 2>&1 || return 1
+    plant "$PROJECT" "$DUMP" "2025-$month-01 03:00:00" || return 1
   done
   [ "$(snapshot_ids | wc -l | tr -d ' ')" = $((before + 13)) ] || return 1
   script fixwell-backup || return 1
-  COMPLETE=$(log_string snapshot)
+  COMPLETE=$(project_field "$PROJECT" snapshot)
   # The newest of today and of the six newest old days; what the weekly and monthly
   # rules keep is among them.
   count=$(snapshot_ids | wc -l | tr -d ' ')
   [ "$count" = 7 ] || return 1
-  dry=$(restic forget --dry-run --json --host fixwell --tag nightly \
+  dry=$(restic forget --dry-run --json --host fixwell --tag "nightly,project:$PROJECT" --group-by host \
     --keep-daily 7 --keep-weekly 4 --keep-monthly 3) || return 1
   grep -q '"keep":\[{' <<<"$dry" && ! grep -q '"remove":\[{' <<<"$dry"
 }
@@ -365,8 +408,8 @@ failed_dump_is_a_failure() {
   grep -q 'dump failure requested' "$TMP/last" || return 1
   grep -q 'other-project-dumped' "$TMP/last" || return 1
   [ "$(log_string result)" = failed ] || return 1
-  grep -q '"failed_projects":\["demo"\]' <<<"$(last_log)" || return 1
-  PARTIAL=$(log_string snapshot)
+  only_failed "$PROJECT" || return 1
+  PARTIAL=$(project_field "$PROJECT" snapshot)
   compose run --rm -T backup rm /dump/only-in-partial </dev/null >"$TMP/last" 2>&1 || return 1
   # The rest is still backed up, and no earlier snapshot is given up for it.
   [ "$(snapshot_ids | wc -l | tr -d ' ')" = $((before + 1)) ] || return 1
@@ -404,7 +447,7 @@ restic_error_leaves_partial() {
   ! PATH="$TMP/shim:$PATH" script fixwell-backup || return 1
   grep -q 'restic backup exited with status 3' "$TMP/last" || return 1
   [ "$(log_string result)" = failed ] || return 1
-  id=$(log_string snapshot)
+  id=$(project_field "$PROJECT" snapshot)
   tagged partial "$id" && [ "$(snapshot_ids --tag nightly)" = "$before" ]
 }
 
@@ -426,7 +469,8 @@ stale_volume_is_a_failure() {
   script fixwell-backup || status=$?
   docker volume rm "$STALE" >/dev/null || return 1
   [ "$status" != 0 ] && grep -q "volume $STALE holds no fresh data" "$TMP/last" &&
-    [ "$(log_string result)" = failed ] && tagged partial "$(log_string snapshot)"
+    [ "$(log_string result)" = failed ] &&
+    tagged partial "$(project_field "$PROJECT" snapshot)"
 }
 
 second_run_refused() {
@@ -451,6 +495,111 @@ second_run_refused() {
   # A lock left by a run that no longer exists is taken over.
   ln -s 999999 "$LOCK" || return 1
   script fixwell-backup && [ ! -L "$LOCK" ]
+}
+
+dumped_at() {
+  in_volumes -v "$DUMP:/v:ro" -- 'stat -c %y /v/db.sql'
+}
+
+# Demo is left alone and named, and the project after it is still dumped.
+demo_not_dumped() {
+  local before=$1
+  grep -q 'other-project-dumped' "$TMP/last" || return 1
+  ! grep -qx "dumping $PROJECT" "$TMP/last" || return 1
+  [ "$(log_string result)" = failed ] || return 1
+  only_failed "$PROJECT" || return 1
+  [ "$(dumped_at)" = "$before" ] && tagged partial "$(project_field "$PROJECT" snapshot)"
+}
+
+unfinished_deploy_is_not_dumped() {
+  local before status=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  before=$(dumped_at) || return 1
+  : >"$ROOT/$PROJECT/.deploying" || return 1
+  script fixwell-backup || status=$?
+  rm "$ROOT/$PROJECT/.deploying" || return 1
+  [ "$status" != 0 ] && grep -q "$PROJECT: a deploy is unfinished" "$TMP/last" && demo_not_dumped "$before"
+}
+
+locked_project_is_not_dumped() {
+  local before status=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  before=$(dumped_at) || return 1
+  # Held as fixwell-deploy holds it, on a descriptor of this shell.
+  exec 8>"$FIXWELL_BACKUP_PROJECT_LOCK_DIR/$PROJECT.lock" && flock -n 8 || return 1
+  FIXWELL_BACKUP_PROJECT_LOCK_WAIT_SECONDS=1 script fixwell-backup 8>&- || status=$?
+  exec 8>&-
+  [ "$status" != 0 ] && grep -q "$PROJECT: still locked" "$TMP/last" && demo_not_dumped "$before" || return 1
+  # Released, it is dumped again.
+  script fixwell-backup && grep -qx "dumping $PROJECT" "$TMP/last"
+}
+
+broken_project_holds_back_nobody() {
+  local broken=${PROJECT}_broken restored=${PROJECT}_after planted theirs ids status=0 today
+  [ "$BACKED_UP" = 1 ] || return 1
+  labelled_volume "$broken" "$OTHER" || return 1
+  in_volumes -v "$broken:/v" -- 'echo theirs >/v/db.sql' || return 1
+  # One old snapshot of each, from earlier today: retention removes it, if it runs.
+  today=$(date -u +%Y-%m-%d)
+  plant "$PROJECT" "$DUMP" "$today 00:00:01" || return 1
+  planted=$(restic snapshots --compact | awk -v d="$today" '$2 == d && $3 == "00:00:01" { print $1 }')
+  plant "$OTHER" "$broken" "$today 00:00:02" || return 1
+  theirs=$(restic snapshots --compact | awk -v d="$today" '$2 == d && $3 == "00:00:02" { print $1 }')
+  [ -n "$planted" ] && [ -n "$theirs" ] || return 1
+  in_volumes -v "$DUMP:/v" -- 'echo new >/v/since-the-break' || return 1
+
+  FIXWELL_TEST_OTHER_STATUS=1 script fixwell-backup || status=$?
+  [ "$status" != 0 ] && [ "$(log_string result)" = failed ] && only_failed "$OTHER" || return 1
+  [ "$(project_field "$PROJECT" result)" = ok ] && [ "$(project_field "$OTHER" result)" = failed ] || return 1
+  tagged nightly "$(project_field "$PROJECT" snapshot)" || return 1
+  tagged partial "$(project_field "$OTHER" snapshot)" || return 1
+  # Its retention ran; the broken project kept everything.
+  ids=$(snapshot_ids) || return 1
+  ! grep -qx "$planted" <<<"$ids" || return 1
+  grep -qx "$theirs" <<<"$ids" || return 1
+  script fixwell-restore "$DUMP" --into "$restored" || return 1
+  in_volumes -v "$restored:/v:ro" -- 'test -s /v/since-the-break' || return 1
+  docker volume rm "$broken" >/dev/null && in_volumes -v "$DUMP:/v" -- 'rm /v/since-the-break'
+}
+
+volume_outside_a_project_is_a_failure() {
+  local loose=${PROJECT}_loose status=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  labelled_volume "$loose" - || return 1
+  in_volumes -v "$loose:/v" -- 'echo loose >/v/file' || return 1
+  script fixwell-backup || status=$?
+  docker volume rm "$loose" >/dev/null || return 1
+  [ "$status" != 0 ] && grep -q "volume $loose belongs to no Compose project" "$TMP/last" &&
+    only_failed "volume:$loose" && [ "$(project_field "$PROJECT" result)" = ok ]
+}
+
+oversized_volume_is_not_uploaded() {
+  local big=${PROJECT}_big status=0
+  [ "$BACKED_UP" = 1 ] || return 1
+  labelled_volume "$big" "$BIG" || return 1
+  # One byte over the limit of this run.
+  in_volumes -v "$big:/v" -- 'head -c 8388609 /dev/zero >/v/file' || return 1
+  FIXWELL_BACKUP_MAX_VOLUME_MB=8 script fixwell-backup || status=$?
+  docker volume rm "$big" >/dev/null || return 1
+  [ "$status" != 0 ] && grep -q "volume $big is larger than 8 MiB and was not uploaded" "$TMP/last" &&
+    only_failed "$BIG" && [ "$(project_field "$BIG" volumes)" = 0 ] &&
+    [ -z "$(snapshot_ids --tag "project:$BIG")" ] && [ "$(project_field "$PROJECT" result)" = ok ]
+}
+
+slow_dump_is_stopped() {
+  local status=0 started=$SECONDS
+  [ "$BACKED_UP" = 1 ] || return 1
+  FIXWELL_BACKUP_DUMP_TIMEOUT_SECONDS=5 FIXWELL_TEST_DUMP_SECONDS=90 script fixwell-backup || status=$?
+  [ "$status" != 0 ] && [ $((SECONDS - started)) -lt 60 ] || return 1
+  grep -q "$PROJECT: the dump took longer than 5 seconds" "$TMP/last" && only_failed "$PROJECT" || return 1
+  # The other project is still dumped, and no container of the run is left.
+  grep -q 'other-project-dumped' "$TMP/last" || return 1
+  [ -z "$(docker ps -aq --filter label=fixwell.backup.run \
+    --filter "label=com.docker.compose.project=$PROJECT")" ] || return 1
+  # Nothing still holds the project's lock.
+  ! command -v flock >/dev/null || (
+    exec 8>"$FIXWELL_BACKUP_PROJECT_LOCK_DIR/$PROJECT.lock" && flock -n 8
+  )
 }
 
 nothing_is_a_failure() {
@@ -484,6 +633,16 @@ check "restic error leaves a partial snapshot" restic_error_leaves_partial
 check "empty volume is not a success" empty_volume_is_a_failure
 check "stale volume is not a success" stale_volume_is_a_failure
 check "second run is refused while one is running" second_run_refused
+check "a project with an unfinished deploy is not dumped" unfinished_deploy_is_not_dumped
+if command -v flock >/dev/null; then
+  check "a project locked by a deploy is not dumped" locked_project_is_not_dumped
+else
+  echo "skip a project locked by a deploy is not dumped (no flock here)"
+fi
+check "a slow dump is stopped and its container removed" slow_dump_is_stopped
+check "a broken project does not hold back the others" broken_project_holds_back_nobody
+check "a volume outside any project is a failure" volume_outside_a_project_is_a_failure
+check "a volume over the size limit is not uploaded" oversized_volume_is_not_uploaded
 check "nothing to back up is a failure" nothing_is_a_failure
 check "no secret in output" no_secret_in_output
 
