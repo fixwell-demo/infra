@@ -47,6 +47,7 @@ its source and tests are.
 | `docs/` | [How a project is deployed onto the server](docs/deploying-a-project.md) |
 | `backups/` | Nightly backup and restore scripts with a restore test ([details](backups/README.md)), installed by the [`backups` role](ansible/roles/backups/README.md) |
 | `examples/whoami/` | The smallest project that can be deployed, registered as `whoami` |
+| `examples/backup-demo/` | A database that opts into the nightly backup and reset, with no route, registered as `backup-demo` |
 | `tools/compose.yml` | Pinned images for Terraform, tflint, Trivy and gitleaks |
 | `Makefile` | Entry point for every check, used locally and in CI |
 | `.github/` | CI workflow and Dependabot settings |
@@ -77,6 +78,9 @@ Compose files the server's deploy script accepts, without starting containers.
 
 `make test` also runs `make test-backup`, which backs up a seeded PostgreSQL database
 to a local S3 server, destroys it, restores it and compares the rows.
+
+`make test` also runs `make test-backup-demo`, which runs the reset and backup services of
+[`examples/backup-demo`](examples/backup-demo/deploy/compose.yml) against its own database.
 
 `make test` also runs `make test-ansible`, which applies the Ansible roles to a
 throwaway Ubuntu 24.04 container (privileged, with systemd and its own Docker),

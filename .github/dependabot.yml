@@ -32,6 +32,10 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: docker-compose
+    directory: /examples/backup-demo/deploy
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
     directory: /backups
     schedule:
       interval: weekly

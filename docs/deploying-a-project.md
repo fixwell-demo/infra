@@ -192,7 +192,8 @@ image that carries `traefik.` labels of its own is refused too. Label keys are
 printable ASCII.
 
 To check a file before pushing it, from this repository (needs Docker Compose 5
-or later and jq; `.env` is taken as empty):
+or later and jq; `.env` is taken as empty). For a project with no route, give `""`
+as the host:
 
 ```sh
 bash ansible/roles/deploy/files/fixwell-deploy --check <project> <host> < ../<project>/deploy/compose.yml
@@ -208,6 +209,8 @@ docker compose run --rm -T reset
 
 every night at 03:00 UTC, or at the next start if the server was off then. The
 service restores the project's data to its fixtures and exits 0. Give it `profiles: [reset]` so a normal `up` does not start it.
+[`examples/backup-demo`](../examples/backup-demo/deploy/compose.yml) is a worked
+example, together with [Backups](#backups).
 
 ## Backups
 
@@ -215,6 +218,10 @@ service restores the project's data to its fixtures and exits 0. Give it `profil
 that). Until then nothing is backed up, whatever a Compose file says.
 
 ### Opting in
+
+The worked example, deployed as the project `backup-demo`, is
+[`examples/backup-demo/deploy/compose.yml`](../examples/backup-demo/deploy/compose.yml):
+a database with a `reset` and a `backup` service and no route. In short:
 
 Add a service named `backup` and a volume with the label `fixwell.backup=true`
 that it mounts:
@@ -317,7 +324,8 @@ curl -ik --resolve <name>.localhost:18443:127.0.0.1 https://<name>.localhost:184
 1. The project is added to `deploy_projects` in `ansible/group_vars/all.yml` with
    the public half of a new deploy key and the hosts it may route, and the playbook
    is run (`make provision`). It creates `/opt/fixwell/<project>/` and installs the
-   key with its forced command. The names `traefik` and `backups` are reserved.
+   key with its forced command. The names `traefik` and `backups` are reserved. A
+   project with no route has `hosts: []` and may declare no router.
 
    ```yaml
    deploy_projects:

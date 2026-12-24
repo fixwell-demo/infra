@@ -48,6 +48,10 @@ rejects() {
 accepts "accepts a web service with a database" fixtures/accept.yml
 accepts "accepts a project that opts into backups" fixtures/accept-backup.yml
 accepts "accepts the example project" ../../../../examples/whoami/deploy/compose.yml whoami whoami.fixwelldemo.com
+# It has no route, hence the empty host.
+accepts "accepts the backup example" ../../../../examples/backup-demo/deploy/compose.yml backup-demo ""
+expect 65 'traefik.http.routers.demo.rule" is not allowed' "rejects a router in a project with no hosts" \
+	fixtures/accept.yml --check demo ""
 
 rejects privileged "service web: privileged is not allowed"
 rejects network-host "service web: network_mode host is not allowed"

@@ -35,3 +35,7 @@ deploy_projects:
   - name: whoami
     public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII+0KideF8/1oQByK5T/3YIpqgCmiKMsdExJbqu5/nzo whoami-deploy
     hosts: [whoami.fixwelldemo.com]
+  # A database for the nightly backup and reset to work on; it has no route.
+  - name: backup-demo
+    public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICWqimn2sZSSqBglywu7/4g+JBe+F2JuP4L3xXRaJGo0 backup-demo-deploy
+    hosts: []

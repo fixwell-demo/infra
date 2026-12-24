@@ -1,0 +1,19 @@
+# Test only, so that no Docker network is created on the machine: the services sit
+# on the default bridge and the clients reach the database by its address there,
+# which asks for the password as the project's network does. No port is published.
+services:
+  db:
+    networks: !reset null
+    network_mode: bridge
+  reset:
+    networks: !reset null
+    network_mode: bridge
+    environment:
+      PGHOST: ${BACKUP_DEMO_DB_HOST:-unset}
+  backup:
+    networks: !reset null
+    network_mode: bridge
+    environment:
+      PGHOST: ${BACKUP_DEMO_DB_HOST:-unset}
+
+networks: !reset {}
