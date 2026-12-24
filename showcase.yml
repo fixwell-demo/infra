@@ -50,9 +50,15 @@ entries:
     runs:
   - skill: backup-restore
     title: Nightly encrypted backups with a tested restore
-    status: planned
-    url:
-    try:
+    status: live
+    url: https://github.com/fixwell-demo/infra/actions/workflows/ci.yml
+    try: >-
+      Open the latest run and its `backup` job: it backs up a seeded PostgreSQL database
+      to an S3-compatible store, checks that what was stored is encrypted, destroys the
+      database, restores it into a fresh volume and compares every row. The same scripts
+      run every night on the server against Cloudflare R2, for the database in
+      examples/backup-demo. To run the test yourself, clone the repository and run
+      `make test-backup`.
     source: backups/
     tests: backups/tests/restore.sh
     runs:
